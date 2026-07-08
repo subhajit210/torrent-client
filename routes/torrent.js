@@ -250,8 +250,12 @@ router.post('/start/:id', (req, res) => {
     let verifiedBytes = 0
     let lastReceivedBytes = torrent.received
     let lastProgressTime = Date.now()
+    let lastVerifiedProgressTime = Date.now()
     let lastEndgameAssistTime = 0
     let lastVerifiedBytesAtAssist = 0
+    let lastSoftRestartTime = 0
+    let lastSwarmCheckTime = 0
+    let softRestartCount = 0
 
     // Prime the counter from any pieces that are already known as verified.
     for (let index = 0; index < torrent.pieces.length; index++) {
@@ -262,74 +266,116 @@ router.post('/start/:id', (req, res) => {
     }
     session.verifiedBytes = verifiedBytes
 
-    // --- Stall detection ---
-    // Use received bytes, not downloaded/progress, because received is the
-    // safer signal that the swarm is still transferring data.
-    function forceMissingPiecesToFront() {
+    // --- Stall detection & recovery ---
+    // Three strategies based on download progress:
+    // 1. softRestart (< 90%): pause/resume to find new peers. Safe, no critical().
+    // 2. endgameAssist (>= 90%): mark remaining pieces as critical. Aggressive but
+    //    safe when only a small number of pieces remain.
+    // 3. checkSwarmHealth (diagnostic): logs whether missing pieces exist in swarm.
+
+    function checkSwarmHealth() {
       const missingPieces = []
-      for (let index = 0; index < torrent.pieces.length; index++) {
-        if (!verifiedPieces.has(index)) {
-          missingPieces.push(index)
+      for (let i = 0; i < torrent.pieces.length; i++) {
+        if (!verifiedPieces.has(i)) missingPieces.push(i)
+      }
+      if (!missingPieces.length) return
+
+      let availableCount = 0
+      for (const idx of missingPieces) {
+        for (const wire of torrent.wires) {
+          if (wire.peerPieces && wire.peerPieces.get(idx)) {
+            availableCount++
+            break
+          }
         }
       }
 
-      if (!missingPieces.length) return false
-
-      for (const index of missingPieces) {
-        torrent.select(index, index, 1000)
-        torrent.critical(index, index)
+      console.log(`[${session.id.substring(0,6)}] Swarm Health: ${availableCount}/${missingPieces.length} missing pieces available from ${torrent.numPeers} peers`)
+      if (availableCount < missingPieces.length) {
+        console.log(`[${session.id.substring(0,6)}] ⚠️ ${missingPieces.length - availableCount} pieces NOT available in swarm. Torrent may be incomplete.`)
       }
-
-      torrent.resume()
-
-      console.log(`[${session.id.substring(0,6)}] Endgame assist: prioritized ${missingPieces.length} remaining pieces.`)
-      return true
     }
 
-    function recoverEndgame() {
+    function softRestart(reason) {
+      if (torrent.done || session.status !== 'downloading') return
+      softRestartCount++
+      console.log(`[${session.id.substring(0,6)}] Soft Restart #${softRestartCount}: ${reason}`)
+
+      torrent.pause()
+      setTimeout(() => {
+        if (!torrent.destroyed && session.status === 'downloading') {
+          torrent.resume()
+        }
+      }, 2000)
+    }
+
+    function endgameAssist() {
       if (torrent.done || session.status !== 'downloading') return
 
-      torrent.rescanFiles((err) => {
-        if (err) {
-          console.log(`[${session.id.substring(0,6)}] Endgame rescan failed: ${err.message}`)
-          return
-        }
+      const now = Date.now()
+      if (now - lastEndgameAssistTime < 15000) return
+      lastEndgameAssistTime = now
 
-        if (torrent.done || session.status !== 'downloading') return
-        forceMissingPiecesToFront()
+      const missingPieces = []
+      for (let i = 0; i < torrent.pieces.length; i++) {
+        if (!verifiedPieces.has(i)) missingPieces.push(i)
+      }
+      if (!missingPieces.length) return
+
+      console.log(`[${session.id.substring(0,6)}] Endgame Assist: prioritizing ${missingPieces.length} remaining pieces`)
+
+      torrent.rescanFiles((err) => {
+        if (err || torrent.done || session.status !== 'downloading') return
+        for (const idx of missingPieces) {
+          torrent.select(idx, idx, 1000)
+          torrent.critical(idx, idx)
+        }
+        torrent.resume()
       })
     }
 
     const stallChecker = setInterval(() => {
-      if (torrent.destroyed) {
+      if (torrent.destroyed || session.status !== 'downloading') {
         clearInterval(stallChecker)
-        return
-      }
-      if (session.status !== 'downloading') {
-        clearInterval(stallChecker)
-        return
-      }
-      if (torrent.received > lastReceivedBytes) {
-        lastReceivedBytes = torrent.received
-        lastProgressTime = Date.now()
         return
       }
 
-      const stalledFor = Date.now() - lastProgressTime
-      if (stalledFor > 30000) { // 30 seconds without new bytes
-        console.log(`[${session.id.substring(0,6)}] Stall detected (no new bytes for 30s). Keeping torrent alive; peers may still be working on rare pieces.`)
+      // Track raw byte receipt — but do NOT return early.
+      // Returning here was the original bug: it bypassed all recovery logic
+      // even when verified progress was completely stuck.
+      if (torrent.received > lastReceivedBytes) {
+        lastReceivedBytes = torrent.received
         lastProgressTime = Date.now()
       }
 
       const progressPercent = verifiedBytes / torrent.length
-      const endgameStalled = verifiedBytes === lastVerifiedBytesAtAssist
-      const shouldBoostTail = progressPercent >= 0.98 && !torrent.done && (
-        Date.now() - lastEndgameAssistTime > 5000 || endgameStalled
-      )
-      if (shouldBoostTail) {
-        lastEndgameAssistTime = Date.now()
+      const verifiedStalledFor = Date.now() - lastVerifiedProgressTime
+      const rawStalledFor = Date.now() - lastProgressTime
+
+      // Log when raw bytes stop arriving
+      if (rawStalledFor > 30000) {
+        console.log(`[${session.id.substring(0,6)}] No new bytes for ${(rawStalledFor / 1000).toFixed(0)}s`)
+        lastProgressTime = Date.now()
+      }
+
+      // Strategy 1: Mid-download soft restart (below 90%)
+      // Pause/resume to drop choking peers and discover new ones via DHT.
+      if (progressPercent < 0.90 && verifiedStalledFor > 60000 && (Date.now() - lastSoftRestartTime > 60000)) {
+        lastSoftRestartTime = Date.now()
+        softRestart(`verified progress stalled for ${(verifiedStalledFor / 1000).toFixed(0)}s at ${(progressPercent * 100).toFixed(1)}%`)
+      }
+
+      // Strategy 2: Endgame assist (90% and above)
+      // Mark remaining pieces as critical so peers prioritize them.
+      if (progressPercent >= 0.90 && !torrent.done && verifiedStalledFor > 30000) {
         lastVerifiedBytesAtAssist = verifiedBytes
-        recoverEndgame()
+        endgameAssist()
+      }
+
+      // Strategy 3: Diagnostic — if stuck for 2+ minutes at any percentage
+      if (verifiedStalledFor > 120000 && (Date.now() - lastSwarmCheckTime > 120000)) {
+        lastSwarmCheckTime = Date.now()
+        checkSwarmHealth()
       }
     }, 10000)
 
@@ -342,10 +388,21 @@ router.post('/start/:id', (req, res) => {
       verifiedBytes += (index === torrent.pieces.length - 1) ? torrent.lastPieceLength : torrent.pieceLength
       session.verifiedBytes = verifiedBytes
       lastProgressTime = Date.now()
+      lastVerifiedProgressTime = Date.now()
+      softRestartCount = 0
+
+      // If we've verified every piece but WebTorrent hasn't fired 'done' yet,
+      // nudge it with a rescan so it flushes to disk and triggers completion.
+      if (verifiedPieces.size >= torrent.pieces.length && !torrent.done) {
+        console.log(`[${session.id.substring(0,6)}] All ${verifiedPieces.size} pieces verified. Finalizing...`)
+        torrent.rescanFiles(() => {})
+      }
     })
 
     torrent.on('download', () => {
       if (session.status !== 'downloading') return
+      // If all pieces verified, stop logging — done event will handle the rest
+      if (verifiedPieces.size >= torrent.pieces.length) return
       // If we got real data, it's not dead. Clear the initial timeout.
       if (deadTorrentTimer && torrent.received > 0) {
         clearTimeout(deadTorrentTimer)
@@ -363,12 +420,8 @@ router.post('/start/:id', (req, res) => {
         const total = (torrent.length / 1024 / 1024).toFixed(1)
         console.log(`[${session.id.substring(0,6)}] ${progressPercent}% | ${downloaded}/${total} MB | ${speed} MB/s | Peers: ${torrent.numPeers}`)
 
-        if (!torrent.done && verifiedBytes / torrent.length >= 0.98) {
-          if (Date.now() - lastEndgameAssistTime > 3000) {
-            lastEndgameAssistTime = Date.now()
-            lastVerifiedBytesAtAssist = verifiedBytes
-            recoverEndgame()
-          }
+        if (!torrent.done && verifiedBytes / torrent.length >= 0.90) {
+          endgameAssist()
         }
       } catch (err) {
         // WebTorrent internal bug: silently skip this tick
@@ -378,10 +431,8 @@ router.post('/start/:id', (req, res) => {
     torrent.on('idle', () => {
       if (session.status !== 'downloading') return
       if (torrent.done) return
-      if (verifiedBytes / torrent.length >= 0.98) {
-        lastEndgameAssistTime = Date.now()
-        lastVerifiedBytesAtAssist = verifiedBytes
-        recoverEndgame()
+      if (verifiedBytes / torrent.length >= 0.90) {
+        endgameAssist()
       }
     })
 
