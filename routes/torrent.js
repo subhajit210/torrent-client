@@ -442,7 +442,7 @@ router.post('/start/:id', (req, res) => {
       if (deadTorrentTimer) clearTimeout(deadTorrentTimer)
       session.status = 'done'
       session.verifiedBytes = session.totalSize // Mark as 100%
-      console.log(`[${session.id.substring(0,6)}] ✅ Download complete! Files are saved in tmp/sessions/${session.id}`)
+      console.log(`[${session.id.substring(0,6)}] Download complete! Files are saved in tmp/sessions/${session.id}`)
       // Destroy the torrent engine to free memory/network, but keep the
       // session in our Map so the user can still query /status/:id.
       // Files stay on disk for streaming later (Phase 7).
