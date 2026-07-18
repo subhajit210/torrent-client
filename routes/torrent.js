@@ -3,6 +3,7 @@ const router = express.Router()
 const multer = require('multer')
 const path = require('path')
 const fs = require('fs')
+const { ZipArchive } = require('archiver')
 
 // ─── Shared WebTorrent clients ─────────────────────────────
 // We use a dynamic import because webtorrent is an ESM module
@@ -468,6 +469,80 @@ router.post('/start/:id', (req, res) => {
   })
 
   res.json({ success: true, message: 'Download started' })
+})
+
+// ─── Route 5: Download completed file ────────────────────────────
+// Streams the downloaded file directly to the browser. Never loads the
+// whole file into memory — uses createReadStream + pipe so the server
+// only holds one small chunk at a time.
+router.get('/download/:id', (req, res) => {
+  const session = getSession(req.params.id)
+
+  if (!session) {
+    return res.status(404).json({ error: 'Session not found' })
+  }
+
+  if (session.status !== 'done') {
+    return res.status(400).json({ error: 'Download is not complete yet' })
+  }
+
+  const sessionPath = path.join(__dirname, '..', 'tmp', 'sessions', session.id)
+
+  if (session.files.length === 1) {
+    // ── Single file: stream directly ──
+    const file = session.files[0]
+    const filePath = path.join(sessionPath, file.path)
+
+    if (!fs.existsSync(filePath)) {
+      return res.status(404).json({ error: 'File not found on disk. It may have been cleaned up.' })
+    }
+
+    const stat = fs.statSync(filePath)
+
+    res.setHeader('Content-Type', 'application/octet-stream')
+    res.setHeader('Content-Disposition', `attachment; filename="${file.name}"`)
+    res.setHeader('Content-Length', stat.size)
+
+    console.log(`[${session.id.substring(0,6)}] Serving file: ${file.name} (${(stat.size / 1024 / 1024).toFixed(1)} MB)`)
+
+    const readStream = fs.createReadStream(filePath)
+    readStream.pipe(res)
+
+    readStream.on('error', (err) => {
+      console.error(`[${session.id.substring(0,6)}] File stream error:`, err.message)
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Failed to stream file' })
+      }
+    })
+  } else {
+    // ── Multi-file: zip on the fly ──
+    // level: 0 = store only (no compression). Much faster for media files
+    // which are already compressed. Saves CPU without losing anything.
+    const archive = new ZipArchive({ zlib: { level: 0 } })
+
+    res.setHeader('Content-Type', 'application/zip')
+    res.setHeader('Content-Disposition', `attachment; filename="${session.name}.zip"`)
+
+    console.log(`[${session.id.substring(0,6)}] Serving ${session.files.length} files as ZIP: ${session.name}.zip`)
+
+    archive.on('error', (err) => {
+      console.error(`[${session.id.substring(0,6)}] Archive error:`, err.message)
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Failed to create zip' })
+      }
+    })
+
+    archive.pipe(res)
+
+    for (const file of session.files) {
+      const filePath = path.join(sessionPath, file.path)
+      if (fs.existsSync(filePath)) {
+        archive.file(filePath, { name: file.name })
+      }
+    }
+
+    archive.finalize()
+  }
 })
 
 module.exports = router
