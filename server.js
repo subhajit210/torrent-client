@@ -1,6 +1,7 @@
 const express = require('express')
 const fs = require('fs')
 const path = require('path')
+const { WebSocketServer } = require('ws')
 const app = express()
 const PORT = 3000
 
@@ -56,6 +57,103 @@ app.get('/health', (req, res) => {
 })
 
 // ─── Start server ────────────────────────────────────────────────
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   console.log(`Server is running on port ${PORT}`)
+})
+
+// ─── WebSocket Server (Phase 6) ──────────────────────────────────
+// Attaches to the same HTTP server on port 3000.
+// Clients connect to ws://localhost:3000/ws/<sessionId>
+// and receive live progress updates every second.
+const { getSession } = require('./lib/sessionManager')
+
+const wss = new WebSocketServer({ server })
+
+wss.on('connection', (ws, req) => {
+  // Extract session ID from the URL path: /ws/abc-123-def
+  const urlParts = req.url.split('/')
+  const sessionId = urlParts[urlParts.length - 1]
+
+  const session = getSession(sessionId)
+  if (!session) {
+    ws.send(JSON.stringify({ error: 'Session not found' }))
+    ws.close()
+    return
+  }
+
+  console.log(`[WS] Client connected for session ${sessionId.substring(0, 6)}`)
+
+  // Push progress every second
+  const pushInterval = setInterval(() => {
+    // Stop if the WebSocket is no longer open
+    if (ws.readyState !== ws.OPEN) {
+      clearInterval(pushInterval)
+      return
+    }
+
+    const verifiedBytes = session.verifiedBytes || 0
+    const totalBytes = session.totalSize || 0
+    const progress = totalBytes > 0 ? parseFloat(((verifiedBytes / totalBytes) * 100).toFixed(1)) : 0
+
+    // Calculate speed and ETA from the live torrent engine
+    let speed = 0
+    let peers = 0
+    let eta = '—'
+
+    if (session.torrent && !session.torrent.destroyed) {
+      try {
+        speed = session.torrent.downloadSpeed || 0
+        peers = session.torrent.numPeers || 0
+
+        if (speed > 0 && totalBytes > verifiedBytes) {
+          const remainingBytes = totalBytes - verifiedBytes
+          const etaSeconds = Math.round(remainingBytes / speed)
+          if (etaSeconds < 60) {
+            eta = `${etaSeconds}s`
+          } else if (etaSeconds < 3600) {
+            eta = `${Math.floor(etaSeconds / 60)}m ${etaSeconds % 60}s`
+          } else {
+            eta = `${Math.floor(etaSeconds / 3600)}h ${Math.floor((etaSeconds % 3600) / 60)}m`
+          }
+        }
+      } catch (err) {
+        // Torrent in transitional state, use defaults
+      }
+    }
+
+    // Format speed for display
+    const speedFormatted = speed >= 1024 * 1024
+      ? `${(speed / 1024 / 1024).toFixed(2)} MB/s`
+      : `${(speed / 1024).toFixed(0)} KB/s`
+
+    const message = {
+      status: session.status,
+      progress,
+      speed: speedFormatted,
+      eta,
+      peers,
+      verifiedBytes,
+      totalBytes
+    }
+
+    ws.send(JSON.stringify(message))
+
+    // If download is done or errored, send final message and close
+    if (session.status === 'done' || session.status === 'error') {
+      clearInterval(pushInterval)
+      ws.close()
+      console.log(`[WS] Session ${sessionId.substring(0, 6)} ${session.status}. Connection closed.`)
+    }
+  }, 1000)
+
+  // Clean up when client disconnects
+  ws.on('close', () => {
+    clearInterval(pushInterval)
+    console.log(`[WS] Client disconnected for session ${sessionId.substring(0, 6)}`)
+  })
+
+  ws.on('error', (err) => {
+    clearInterval(pushInterval)
+    console.error(`[WS] Error for session ${sessionId.substring(0, 6)}:`, err.message)
+  })
 })
