@@ -58,4 +58,4 @@ Server starts on `http://localhost:3000`.
 
 ## Status
 
-🚧 **Under active development.** Core backend is functional — working on WebSocket live progress, file serving, and frontend UI.
+**Under active development.** Core backend is functional — working on WebSocket live progress, file serving, and frontend UI.
