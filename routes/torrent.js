@@ -543,6 +543,13 @@ router.get('/download/:id', (req, res) => {
 
     archive.finalize()
   }
+
+  // Once the response stream finishes successfully, the file has been fully sent.
+  // We can safely delete the temp files from the server.
+  res.on('finish', () => {
+    console.log(`[${session.id.substring(0,6)}] Download complete. Cleaning up temp files...`)
+    cleanup(session.id)
+  })
 })
 
 module.exports = router

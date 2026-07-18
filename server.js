@@ -66,6 +66,7 @@ const server = app.listen(PORT, () => {
 // Clients connect to ws://localhost:3000/ws/<sessionId>
 // and receive live progress updates every second.
 const { getSession } = require('./lib/sessionManager')
+const { cleanup } = require('./lib/cleanup')
 
 const wss = new WebSocketServer({ server })
 
@@ -150,6 +151,12 @@ wss.on('connection', (ws, req) => {
   ws.on('close', () => {
     clearInterval(pushInterval)
     console.log(`[WS] Client disconnected for session ${sessionId.substring(0, 6)}`)
+    
+    // If the download isn't finished and the user disconnects, abandon the download
+    if (session && session.status !== 'done' && session.status !== 'error') {
+      console.log(`[WS] User abandoned session ${sessionId.substring(0, 6)} mid-download. Cleaning up...`)
+      cleanup(sessionId)
+    }
   })
 
   ws.on('error', (err) => {
