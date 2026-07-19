@@ -115,8 +115,8 @@
 
   <div class="connect-box">
     <input type="text" id="sessionId" placeholder="Paste session ID here..." />
-    <button id="connectBtn" onclick="connect()">Connect</button>
-    <button id="disconnectBtn" class="disconnect" onclick="disconnect()" disabled>Disconnect</button>
+    <button id="connectBtn">Connect</button>
+    <button id="disconnectBtn" class="disconnect" disabled>Disconnect</button>
   </div>
 
   <span id="statusBadge" class="status-badge disconnected">Disconnected</span>
@@ -215,6 +215,9 @@
     function disconnect() {
       if (ws) ws.close()
     }
+
+    document.getElementById('connectBtn').addEventListener('click', connect)
+    document.getElementById('disconnectBtn').addEventListener('click', disconnect)
   </script>
 </body>
 </html>

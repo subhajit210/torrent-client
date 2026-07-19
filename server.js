@@ -113,11 +113,10 @@ wss.on('connection', (ws, req) => {
 
   console.log(`[WS] Client connected for session ${sessionId.substring(0, 6)}`)
 
-  // Push progress every second
-  const pushInterval = setInterval(() => {
+  function sendProgress() {
     // Stop if the WebSocket is no longer open
     if (ws.readyState !== ws.OPEN) {
-      clearInterval(pushInterval)
+      if (pushInterval) clearInterval(pushInterval)
       return
     }
 
@@ -170,11 +169,18 @@ wss.on('connection', (ws, req) => {
 
     // If download is done or errored, send final message and close
     if (session.status === 'done' || session.status === 'error') {
-      clearInterval(pushInterval)
+      if (pushInterval) clearInterval(pushInterval)
       ws.close()
       console.log(`[WS] Session ${sessionId.substring(0, 6)} ${session.status}. Connection closed.`)
     }
-  }, 1000)
+  }
+
+  // Send initial state immediately, then every second
+  sendProgress()
+  let pushInterval = null
+  if (ws.readyState === ws.OPEN && session.status !== 'done' && session.status !== 'error') {
+    pushInterval = setInterval(sendProgress, 1000)
+  }
 
   // Clean up when client disconnects
   ws.on('close', () => {

@@ -115,7 +115,7 @@ router.post('/', async (req, res) => {
     return res.status(429).json({ error: 'Server is busy. Please try again in a few minutes.' })
   }
 
-  const rateCheck = checkRateLimit(req.ip)
+  const rateCheck = await checkRateLimit(req.ip)
   if (!rateCheck.allowed) {
     return res.status(429).json({
       error: `You've reached the limit of downloads in 24 hours. Try again in ${rateCheck.resetIn}.`
@@ -137,13 +137,12 @@ router.post('/', async (req, res) => {
     // --- PHASE 3: Validation ---
     const validation = validateTorrent(metadata)
     if (!validation.valid) {
-      // 413 Payload Too Large is a good status code for size limits, but 400 works too
+      recordDownload({ ip: req.ip, infoHash: metadata.infoHash, fileName: metadata.name, totalSizeBytes: metadata.totalSize, status: 'rejected' })
       return res.status(400).json({ error: validation.reason })
     }
 
     // --- PHASE 4: Sessions ---
-    const sessionId = createSession(metadata, magnetLink)
-    recordDownload(req.ip)
+    const sessionId = createSession(metadata, magnetLink, req.ip)
     res.json({ sessionId, files: metadata.files, remaining: rateCheck.remaining - 1 })
   } catch (err) {
     console.error('Metadata fetch failed:', err.message)
@@ -159,7 +158,7 @@ router.post('/upload', upload.single('torrent'), async (req, res) => {
     return res.status(429).json({ error: 'Server is busy. Please try again in a few minutes.' })
   }
 
-  const rateCheck = checkRateLimit(req.ip)
+  const rateCheck = await checkRateLimit(req.ip)
   if (!rateCheck.allowed) {
     if (req.file) fs.unlinkSync(req.file.path)
     return res.status(429).json({
@@ -183,8 +182,7 @@ router.post('/upload', upload.single('torrent'), async (req, res) => {
     fs.unlinkSync(req.file.path)
 
     // --- PHASE 4: Sessions ---
-    const sessionId = createSession(metadata, metadata.infoHash)
-    recordDownload(req.ip)
+    const sessionId = createSession(metadata, metadata.infoHash, req.ip)
     res.json({ sessionId, files: metadata.files, remaining: rateCheck.remaining - 1 })
   } catch (err) {
     console.error('Metadata fetch failed:', err.message)
@@ -279,10 +277,11 @@ router.post('/start/:id', (req, res) => {
     fs.mkdirSync(sessionPath, { recursive: true })
   }
 
-  // --- PHASE 10 Preview: Dead torrent timeout ---
+  // --- Dead torrent timeout ---
   let deadTorrentTimer = setTimeout(() => {
     console.error(`[${session.id.substring(0,6)}] Torrent timeout - no seeders.`)
     session.status = 'error'
+    recordDownload({ ip: session.ip, infoHash: session.infoHash, fileName: session.name, totalSizeBytes: session.totalSize, status: 'timed_out' })
     cleanup(session.id)
   }, 30000)
 
@@ -491,6 +490,8 @@ router.post('/start/:id', (req, res) => {
       session.status = 'done'
       session.verifiedBytes = session.totalSize // Mark as 100%
       console.log(`[${session.id.substring(0,6)}] Download complete! Files are saved in tmp/sessions/${session.id}`)
+      // Record the successful download in the database
+      recordDownload({ ip: session.ip, infoHash: session.infoHash, fileName: session.name, totalSizeBytes: session.totalSize, status: 'completed' })
       // Destroy the torrent engine to free memory/network, but keep the
       // session in our Map so the user can still query /status/:id.
       // Files stay on disk for streaming later (Phase 7).
@@ -506,6 +507,7 @@ router.post('/start/:id', (req, res) => {
       if (deadTorrentTimer) clearTimeout(deadTorrentTimer)
       console.error(`[${session.id.substring(0,6)}] Torrent error:`, err.message)
       session.status = 'error'
+      recordDownload({ ip: session.ip, infoHash: session.infoHash, fileName: session.name, totalSizeBytes: session.totalSize, status: 'failed' })
       cleanup(session.id)
     })
   }
@@ -601,6 +603,31 @@ router.get('/download/:id', (req, res) => {
     console.log(`[${session.id.substring(0,6)}] Download complete. Cleaning up temp files...`)
     cleanup(session.id)
   })
+})
+
+// ─── Route 6: Stats endpoint ─────────────────────────────────────
+// Returns download statistics from the database.
+// Useful for the frontend to display a "X files downloaded" counter.
+const { prisma } = require('../lib/db')
+
+router.get('/stats', async (req, res) => {
+  try {
+    const [totalCompleted, totalFailed, totalRejected] = await Promise.all([
+      prisma.download.count({ where: { status: 'completed' } }),
+      prisma.download.count({ where: { status: { in: ['failed', 'timed_out'] } } }),
+      prisma.download.count({ where: { status: 'rejected' } })
+    ])
+
+    res.json({
+      totalCompleted,
+      totalFailed,
+      totalRejected,
+      totalAll: totalCompleted + totalFailed + totalRejected
+    })
+  } catch (err) {
+    console.error('[DB] Stats query failed:', err.message)
+    res.status(500).json({ error: 'Failed to fetch stats' })
+  }
 })
 
 module.exports = router
