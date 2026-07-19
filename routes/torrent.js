@@ -88,17 +88,43 @@ function fetchMetadata(source) {
 const { validateTorrent } = require('../lib/validateTorrent')
 const { createSession, getSession, getActiveCount } = require('../lib/sessionManager')
 const { cleanup } = require('../lib/cleanup')
+const { checkRateLimit, recordDownload } = require('../lib/rateLimiter')
+
+const MAX_SESSIONS = parseInt(process.env.MAX_CONCURRENT_SESSIONS || '10', 10)
+
+// ─── Input Validation Helpers ────────────────────────────────────
+// Prevents path traversal attacks via crafted session IDs.
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+
+function isValidUUID(id) {
+  return typeof id === 'string' && UUID_REGEX.test(id)
+}
+
+function isValidMagnetLink(link) {
+  if (typeof link !== 'string') return false
+  if (link.length > 2000) return false
+  if (!link.startsWith('magnet:?')) return false
+  if (!link.includes('xt=urn:btih:')) return false
+  return true
+}
 
 // ─── Route 1: Magnet link ────────────────────────────────────────
 router.post('/', async (req, res) => {
-  // --- PHASE 10 Preview: Global Session Cap ---
-  if (getActiveCount() >= 10) {
+  // --- Abuse Protection ---
+  if (getActiveCount() >= MAX_SESSIONS) {
     return res.status(429).json({ error: 'Server is busy. Please try again in a few minutes.' })
+  }
+
+  const rateCheck = checkRateLimit(req.ip)
+  if (!rateCheck.allowed) {
+    return res.status(429).json({
+      error: `You've reached the limit of downloads in 24 hours. Try again in ${rateCheck.resetIn}.`
+    })
   }
 
   const { magnetLink } = req.body
 
-  if (!magnetLink || !magnetLink.startsWith('magnet:?')) {
+  if (!isValidMagnetLink(magnetLink)) {
     return res.status(400).json({ error: 'Invalid or missing magnet link' })
   }
 
@@ -117,7 +143,8 @@ router.post('/', async (req, res) => {
 
     // --- PHASE 4: Sessions ---
     const sessionId = createSession(metadata, magnetLink)
-    res.json({ sessionId, files: metadata.files })
+    recordDownload(req.ip)
+    res.json({ sessionId, files: metadata.files, remaining: rateCheck.remaining - 1 })
   } catch (err) {
     console.error('Metadata fetch failed:', err.message)
     res.status(500).json({ error: err.message })
@@ -126,10 +153,18 @@ router.post('/', async (req, res) => {
 
 // ─── Route 2: .torrent file upload ───────────────────────────────
 router.post('/upload', upload.single('torrent'), async (req, res) => {
-  // --- PHASE 10 Preview: Global Session Cap ---
-  if (getActiveCount() >= 10) {
-    if (req.file) fs.unlinkSync(req.file.path) // Cleanup uploaded file before rejecting
+  // --- Abuse Protection ---
+  if (getActiveCount() >= MAX_SESSIONS) {
+    if (req.file) fs.unlinkSync(req.file.path)
     return res.status(429).json({ error: 'Server is busy. Please try again in a few minutes.' })
+  }
+
+  const rateCheck = checkRateLimit(req.ip)
+  if (!rateCheck.allowed) {
+    if (req.file) fs.unlinkSync(req.file.path)
+    return res.status(429).json({
+      error: `You've reached the limit of downloads in 24 hours. Try again in ${rateCheck.resetIn}.`
+    })
   }
 
   if (!req.file) {
@@ -148,9 +183,9 @@ router.post('/upload', upload.single('torrent'), async (req, res) => {
     fs.unlinkSync(req.file.path)
 
     // --- PHASE 4: Sessions ---
-    // The source here is the original uploaded filename or infoHash
     const sessionId = createSession(metadata, metadata.infoHash)
-    res.json({ sessionId, files: metadata.files })
+    recordDownload(req.ip)
+    res.json({ sessionId, files: metadata.files, remaining: rateCheck.remaining - 1 })
   } catch (err) {
     console.error('Metadata fetch failed:', err.message)
     res.status(500).json({ error: err.message })
@@ -161,6 +196,10 @@ router.post('/upload', upload.single('torrent'), async (req, res) => {
 // We will remove this in production, but it lets us look inside
 // our in-memory Map to verify the session exists.
 router.get('/session/:id', (req, res) => {
+  if (!isValidUUID(req.params.id)) {
+    return res.status(400).json({ error: 'Invalid session ID' })
+  }
+
   const session = getSession(req.params.id)
   
   if (!session) {
@@ -175,6 +214,10 @@ router.get('/session/:id', (req, res) => {
 // Unlike /session/:id (which dumps the raw internal object), this returns
 // only the data a UI would need to render a progress bar.
 router.get('/status/:id', (req, res) => {
+  if (!isValidUUID(req.params.id)) {
+    return res.status(400).json({ error: 'Invalid session ID' })
+  }
+
   const session = getSession(req.params.id)
 
   if (!session) {
@@ -214,6 +257,10 @@ router.get('/status/:id', (req, res) => {
 
 // ─── Route 4: Start downloading ──────────────────────────────────
 router.post('/start/:id', (req, res) => {
+  if (!isValidUUID(req.params.id)) {
+    return res.status(400).json({ error: 'Invalid session ID' })
+  }
+
   const session = getSession(req.params.id)
   
   if (!session) {
@@ -476,6 +523,10 @@ router.post('/start/:id', (req, res) => {
 // whole file into memory — uses createReadStream + pipe so the server
 // only holds one small chunk at a time.
 router.get('/download/:id', (req, res) => {
+  if (!isValidUUID(req.params.id)) {
+    return res.status(400).json({ error: 'Invalid session ID' })
+  }
+
   const session = getSession(req.params.id)
 
   if (!session) {

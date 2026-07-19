@@ -1,9 +1,12 @@
 const express = require('express')
 const fs = require('fs')
 const path = require('path')
+const helmet = require('helmet')
+const cors = require('cors')
 const { WebSocketServer } = require('ws')
+
 const app = express()
-const PORT = 3000
+const PORT = process.env.PORT || 3000
 
 // ─── Startup Cleanup ──────────────────────────────────────────────
 // If the server crashes and restarts, wipe out any leftover temp files.
@@ -33,10 +36,36 @@ process.on('uncaughtException', (err) => {
   }
 })
 
-// ─── Middleware ───────────────────────────────────────────────────
+// ─── Security Middleware ─────────────────────────────────────────
+// Trust proxy: required when deployed behind a reverse proxy (Railway, Render, Nginx).
+// Without this, req.ip returns the proxy's IP instead of the user's real IP,
+// which completely breaks rate limiting.
+app.set('trust proxy', 1)
+
+// Helmet: sets 15+ security HTTP headers automatically.
+// CSP, X-Frame-Options, X-Content-Type-Options, HSTS, etc.
+app.use(helmet({
+  contentSecurityPolicy: {
+    directives: {
+      defaultSrc: ["'self'"],
+      scriptSrc: ["'self'", "'unsafe-inline'"],  // Allow inline scripts for test-ws.html
+      styleSrc: ["'self'", "'unsafe-inline'"],    // Allow inline styles for test-ws.html
+      connectSrc: ["'self'", "ws:", "wss:"],      // Allow WebSocket connections
+    }
+  }
+}))
+
+// CORS: controls which domains can call your API.
+// In development: allow all origins. In production: restrict to your frontend domain.
+app.use(cors({
+  origin: process.env.CORS_ORIGIN || '*',
+  methods: ['GET', 'POST']
+}))
+
+// ─── Body Parsing ────────────────────────────────────────────────
 // express.json() parses incoming JSON bodies → puts the result on req.body
-// Without this, req.body would be undefined when someone sends JSON
-app.use(express.json())
+// Limit to 1MB to prevent oversized payloads from crashing the server.
+app.use(express.json({ limit: '1mb' }))
 
 // Serve static files (HTML, CSS, JS) from the public/ folder
 app.use(express.static('public'))
@@ -65,7 +94,7 @@ const server = app.listen(PORT, () => {
 // Attaches to the same HTTP server on port 3000.
 // Clients connect to ws://localhost:3000/ws/<sessionId>
 // and receive live progress updates every second.
-const { getSession } = require('./lib/sessionManager')
+const { getSession, getAllSessions } = require('./lib/sessionManager')
 const { cleanup } = require('./lib/cleanup')
 
 const wss = new WebSocketServer({ server })
@@ -164,3 +193,44 @@ wss.on('connection', (ws, req) => {
     console.error(`[WS] Error for session ${sessionId.substring(0, 6)}:`, err.message)
   })
 })
+
+// ─── Graceful Shutdown ───────────────────────────────────────────
+// When deploying to Railway/Render/etc., the platform sends SIGTERM
+// before killing the process. We need to clean up properly.
+function gracefulShutdown(signal) {
+  console.log(`\n[Server] ${signal} received. Shutting down gracefully...`)
+
+  // 1. Stop accepting new HTTP connections
+  server.close(() => {
+    console.log('[Server] HTTP server closed.')
+  })
+
+  // 2. Close all WebSocket connections cleanly
+  for (const client of wss.clients) {
+    client.send(JSON.stringify({ status: 'shutdown', message: 'Server is shutting down' }))
+    client.close()
+  }
+  console.log(`[Server] Closed ${wss.clients.size} WebSocket connections.`)
+
+  // 3. Clean up all active sessions (stop downloads, delete temp files)
+  const sessions = getAllSessions()
+  let cleanedCount = 0
+  for (const [id, session] of sessions) {
+    if (session.status === 'downloading') {
+      cleanup(id)
+      cleanedCount++
+    }
+  }
+  if (cleanedCount > 0) {
+    console.log(`[Server] Cleaned up ${cleanedCount} active downloads.`)
+  }
+
+  // 4. Give cleanup a moment to finish, then exit
+  setTimeout(() => {
+    console.log('[Server] Goodbye.')
+    process.exit(0)
+  }, 2000)
+}
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'))
+process.on('SIGINT', () => gracefulShutdown('SIGINT'))
