@@ -9,10 +9,21 @@ const { ZipArchive } = require('archiver')
 // We use a dynamic import because webtorrent is an ESM module
 let client;
 let metadataClient; // Separate client just for fetching metadata to avoid race conditions
+
+const ANNOUNCE_LIST = [
+  'udp://tracker.opentrackr.org:1337/announce',
+  'udp://tracker.dler.org:6969/announce',
+  'udp://open.tracker.cl:1337/announce',
+  'udp://9.rarbg.com:2810/announce',
+  'udp://tracker.torrent.eu.org:451/announce',
+  'udp://exodus.desync.com:6969/announce',
+  'udp://tracker.theoks.net:6969/announce'
+]
+
 import('webtorrent').then(module => {
   const WebTorrent = module.default
-  client = new WebTorrent()
-  metadataClient = new WebTorrent()
+  client = new WebTorrent({ maxConns: 200 })
+  metadataClient = new WebTorrent({ maxConns: 200 })
 }).catch(err => {
   console.error('Failed to load WebTorrent:', err)
 })
@@ -53,7 +64,10 @@ function fetchMetadata(source) {
       reject(new Error('Timed out waiting for torrent metadata. The torrent may be dead.'))
     }, 30000)
 
-    metadataClient.add(source, { path: path.join(__dirname, '..', 'tmp', 'sessions', 'metadata-temp') }, (torrent) => {
+    metadataClient.add(source, { 
+      path: path.join(__dirname, '..', 'tmp', 'sessions', 'metadata-temp'),
+      announce: ANNOUNCE_LIST
+    }, (torrent) => {
       // This callback fires when metadata is ready.
       // torrent.files now has the full file list with names and sizes.
       clearTimeout(timeout)
@@ -86,9 +100,10 @@ function fetchMetadata(source) {
 }
 
 const { validateTorrent } = require('../lib/validateTorrent')
-const { createSession, getSession, getActiveCount } = require('../lib/sessionManager')
+const { createSession, getSession, updateLastActive, getActiveCount } = require('../lib/sessionManager')
 const { cleanup } = require('../lib/cleanup')
 const { checkRateLimit, recordDownload } = require('../lib/rateLimiter')
+const { fetchTmdb } = require('../lib/tmdb')
 
 const MAX_SESSIONS = parseInt(process.env.MAX_CONCURRENT_SESSIONS || '10', 10)
 
@@ -131,6 +146,7 @@ router.post('/', async (req, res) => {
   console.log('Received magnet link:', magnetLink)
 
   try {
+    // Wait for the DHT network to resolve metadata before showing preview
     const metadata = await fetchMetadata(magnetLink)
     console.log('Got metadata:', metadata.name, `(${metadata.fileCount} files, ${(metadata.totalSize / 1024 / 1024).toFixed(1)} MB)`)
     
@@ -143,7 +159,18 @@ router.post('/', async (req, res) => {
 
     // --- PHASE 4: Sessions ---
     const sessionId = createSession(metadata, magnetLink, req.ip)
-    res.json({ sessionId, files: metadata.files, remaining: rateCheck.remaining - 1 })
+    
+    // Fetch TMDB using the parsed name
+    const tmdb = await fetchTmdb(metadata.name)
+    
+    res.json({
+      sessionId,
+      name: metadata.name,
+      totalSize: metadata.totalSize,
+      files: metadata.files,
+      remaining: rateCheck.remaining - 1,
+      tmdb
+    })
   } catch (err) {
     console.error('Metadata fetch failed:', err.message)
     res.status(500).json({ error: err.message })
@@ -181,9 +208,23 @@ router.post('/upload', upload.single('torrent'), async (req, res) => {
     // Clean up the uploaded .torrent file — we don't need it anymore
     fs.unlinkSync(req.file.path)
 
+    const validation = validateTorrent(metadata)
+    if (!validation.valid) {
+      recordDownload({ ip: req.ip, infoHash: metadata.infoHash, fileName: metadata.name, totalSizeBytes: metadata.totalSize, status: 'rejected' })
+      return res.status(400).json({ error: validation.reason })
+    }
+
     // --- PHASE 4: Sessions ---
     const sessionId = createSession(metadata, metadata.infoHash, req.ip)
-    res.json({ sessionId, files: metadata.files, remaining: rateCheck.remaining - 1 })
+    const tmdb = await fetchTmdb(metadata.name)
+    res.json({
+      sessionId,
+      name: metadata.name,
+      totalSize: metadata.totalSize,
+      files: metadata.files,
+      remaining: rateCheck.remaining - 1,
+      tmdb
+    })
   } catch (err) {
     console.error('Metadata fetch failed:', err.message)
     res.status(500).json({ error: err.message })
@@ -207,6 +248,24 @@ router.get('/session/:id', (req, res) => {
   res.json(session)
 })
 
+// ─── Route 3a: Cancel Download ────────────────────────────────────
+// Explictly destroys a torrent and frees resources, triggered by 
+// the user clicking "Cancel" in the UI.
+router.post('/cancel/:id', async (req, res) => {
+  if (!isValidUUID(req.params.id)) {
+    return res.status(400).json({ error: 'Invalid session ID' })
+  }
+
+  const session = getSession(req.params.id)
+  if (!session) {
+    return res.status(404).json({ error: 'Session not found' })
+  }
+
+  console.log(`[API] User explicitly cancelled session ${req.params.id.substring(0, 6)}`)
+  await cleanup(session.id)
+  res.json({ success: true, message: 'Download cancelled and cleaned up.' })
+})
+
 // ─── Route 3b: Status endpoint ──────────────────────────────────
 // Returns a clean, frontend-friendly view of a session's download progress.
 // Unlike /session/:id (which dumps the raw internal object), this returns
@@ -221,6 +280,8 @@ router.get('/status/:id', (req, res) => {
   if (!session) {
     return res.status(404).json({ error: 'Session not found' })
   }
+
+  updateLastActive(session.id)
 
   const verifiedBytes = session.verifiedBytes || 0
   const totalBytes = session.totalSize || 0
@@ -387,6 +448,12 @@ router.post('/start/:id', (req, res) => {
         return
       }
 
+      // Check if we are stuck at 100% without firing done
+      if (verifiedPieces.size >= torrent.pieces.length && !torrent.done) {
+        finalizeTorrent()
+        return
+      }
+
       // Track raw byte receipt — but do NOT return early.
       // Returning here was the original bug: it bypassed all recovery logic
       // even when verified progress was completely stuck.
@@ -440,11 +507,23 @@ router.post('/start/:id', (req, res) => {
 
       // If we've verified every piece but WebTorrent hasn't fired 'done' yet,
       // nudge it with a rescan so it flushes to disk and triggers completion.
-      if (verifiedPieces.size >= torrent.pieces.length && !torrent.done) {
-        console.log(`[${session.id.substring(0,6)}] All ${verifiedPieces.size} pieces verified. Finalizing...`)
-        torrent.rescanFiles(() => {})
-      }
+      finalizeTorrent()
     })
+
+    function finalizeTorrent() {
+      if (verifiedPieces.size >= torrent.pieces.length && !torrent.done) {
+        if (!torrent._isFinalizing) {
+          torrent._isFinalizing = true
+          console.log(`[${session.id.substring(0,6)}] All ${verifiedPieces.size} pieces verified. Finalizing...`)
+          torrent.rescanFiles(() => {
+            if (session.status !== 'done') {
+              console.log(`[${session.id.substring(0,6)}] rescan finished, forcing completion.`)
+              torrent.emit('done')
+            }
+          })
+        }
+      }
+    }
 
     torrent.on('download', () => {
       if (session.status !== 'downloading') return
@@ -513,7 +592,10 @@ router.post('/start/:id', (req, res) => {
   }
 
   // Start the actual download from the internet to the disk
-  client.add(session.source, { path: sessionPath }, (torrent) => {
+  client.add(session.source, { 
+    path: sessionPath,
+    announce: ANNOUNCE_LIST
+  }, (torrent) => {
     wireUpTorrent(torrent, session, sessionPath)
   })
 
@@ -534,6 +616,8 @@ router.get('/download/:id', (req, res) => {
   if (!session) {
     return res.status(404).json({ error: 'Session not found' })
   }
+
+  updateLastActive(session.id)
 
   if (session.status !== 'done') {
     return res.status(400).json({ error: 'Download is not complete yet' })

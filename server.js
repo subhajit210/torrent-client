@@ -16,6 +16,9 @@ if (fs.existsSync(sessionsTmpDir)) {
 }
 fs.mkdirSync(sessionsTmpDir, { recursive: true })
 
+const { startGarbageCollector } = require('./lib/garbageCollector')
+startGarbageCollector()
+
 // ─── Global Error Safety Net ──────────────────────────────────────
 // WebTorrent has known internal bugs where it accesses null pieces.
 // Without this, those crashes kill the entire Node.js process.
@@ -48,9 +51,11 @@ app.use(helmet({
   contentSecurityPolicy: {
     directives: {
       defaultSrc: ["'self'"],
-      scriptSrc: ["'self'", "'unsafe-inline'"],  // Allow inline scripts for test-ws.html
-      styleSrc: ["'self'", "'unsafe-inline'"],    // Allow inline styles for test-ws.html
-      connectSrc: ["'self'", "ws:", "wss:"],      // Allow WebSocket connections
+      scriptSrc: ["'self'", "'unsafe-inline'"],
+      styleSrc: ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com"],
+      fontSrc: ["'self'", "https://fonts.gstatic.com"],
+      imgSrc: ["'self'", "https://image.tmdb.org", "data:"],
+      connectSrc: ["'self'", "ws:", "wss:"],
     }
   }
 }))
@@ -76,11 +81,11 @@ app.use(express.static('public'))
 const torrentRoutes = require('./routes/torrent')
 app.use('/api/torrent', torrentRoutes)
 
-// Health & status
-app.get('/', (req, res) => {
-  res.json({ message: 'Torrent downloader is running' })
-})
+// Mount the TMDB metadata route under /api/metadata
+const metadataRoutes = require('./routes/metadata')
+app.use('/api/metadata', metadataRoutes)
 
+// Health & status
 app.get('/health', (req, res) => {
   res.json({ status: 'ok' })
 })
@@ -94,7 +99,7 @@ const server = app.listen(PORT, () => {
 // Attaches to the same HTTP server on port 3000.
 // Clients connect to ws://localhost:3000/ws/<sessionId>
 // and receive live progress updates every second.
-const { getSession, getAllSessions } = require('./lib/sessionManager')
+const { getSession, getAllSessions, updateLastActive } = require('./lib/sessionManager')
 const { cleanup } = require('./lib/cleanup')
 
 const wss = new WebSocketServer({ server })
@@ -111,6 +116,7 @@ wss.on('connection', (ws, req) => {
     return
   }
 
+  updateLastActive(sessionId)
   console.log(`[WS] Client connected for session ${sessionId.substring(0, 6)}`)
 
   function sendProgress() {
@@ -185,13 +191,7 @@ wss.on('connection', (ws, req) => {
   // Clean up when client disconnects
   ws.on('close', () => {
     clearInterval(pushInterval)
-    console.log(`[WS] Client disconnected for session ${sessionId.substring(0, 6)}`)
-    
-    // If the download isn't finished and the user disconnects, abandon the download
-    if (session && session.status !== 'done' && session.status !== 'error') {
-      console.log(`[WS] User abandoned session ${sessionId.substring(0, 6)} mid-download. Cleaning up...`)
-      cleanup(sessionId)
-    }
+    console.log(`[WS] Client disconnected for session ${sessionId.substring(0, 6)}. Download continues in background.`)
   })
 
   ws.on('error', (err) => {

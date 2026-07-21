@@ -22,6 +22,7 @@
     "multer": "^2.2.0",
     "pg": "^8.22.0",
     "prisma": "^7.8.0",
+    "torrent-name-parser": "^0.6.5",
     "uuid": "^14.0.1",
     "webtorrent": "^3.0.16",
     "ws": "^8.21.1"
