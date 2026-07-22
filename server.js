@@ -217,8 +217,8 @@ wss.on('connection', (ws, req) => {
 
     ws.send(JSON.stringify(message))
 
-    // If download is done or errored, send final message and close
-    if (session.status === 'done' || session.status === 'error') {
+    // If download is done, errored, or abandoned, send final message and close
+    if (session.status === 'done' || session.status === 'error' || session.status === 'abandoned') {
       if (pushInterval) clearInterval(pushInterval)
       ws.close()
       console.log(`[WS] Session ${sessionId.substring(0, 6)} ${session.status}. Connection closed.`)
@@ -235,7 +235,9 @@ wss.on('connection', (ws, req) => {
   // Clean up when client disconnects
   ws.on('close', () => {
     clearInterval(pushInterval)
-    console.log(`[WS] Client disconnected for session ${sessionId.substring(0, 6)}. Download continues in background.`)
+    if (session.status === 'downloading' || session.status === 'pending') {
+      console.log(`[WS] Client disconnected for session ${sessionId.substring(0, 6)}. Download continues in background.`)
+    }
   })
 
   ws.on('error', (err) => {

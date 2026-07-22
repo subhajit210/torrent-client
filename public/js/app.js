@@ -145,7 +145,7 @@ function showInfoSkeleton() {
 }
 
 async function resetToHome(isPopState = false) {
-  if (!isPopState && currentSession && typeof currentSession === 'object') {
+  if (currentSession && typeof currentSession === 'object') {
     try {
       await fetch(`${API}/cancel/${currentSession.id}`, { method: 'POST' })
     } catch(err) {}
@@ -476,11 +476,9 @@ function connectWebSocket() {
     if (msg.status === 'done') {
       saveBtn.href = `${API}/download/${currentSession.id}`
       showView('done')
-    }
-
-    if (msg.status === 'error') {
-      showView('preview')
-      showError('Download failed. The torrent may be dead or timed out.')
+    } else if (msg.status === 'error' || msg.status === 'abandoned') {
+      showError('Download was cancelled or encountered an error.')
+      resetToHome(true)
     }
   }
 

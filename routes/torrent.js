@@ -101,12 +101,13 @@ async function fetchMetadata(source) {
 }
 
 const { validateTorrent } = require('../lib/validateTorrent')
-const { createSession, getSession, updateLastActive, updateSessionStatus, getActiveCount } = require('../lib/sessionManager')
+const { createSession, getSession, updateLastActive, updateSessionStatus, getActiveCount, getDownloadingCountForIP } = require('../lib/sessionManager')
 const { cleanup } = require('../lib/cleanup')
 const { checkRateLimit, recordDownload } = require('../lib/rateLimiter')
 const { fetchTmdb } = require('../lib/tmdb')
 
 const MAX_SESSIONS = parseInt(process.env.MAX_CONCURRENT_SESSIONS || '10', 10)
+const MAX_CONCURRENT_PER_IP = parseInt(process.env.MAX_CONCURRENT_PER_IP || '1', 10)
 const DEAD_TORRENT_TIMEOUT_MS = parseInt(process.env.DEAD_TORRENT_TIMEOUT_SECONDS || '60', 10) * 1000
 
 // ─── Input Validation Helpers ────────────────────────────────────
@@ -130,6 +131,10 @@ router.post('/', async (req, res) => {
   // --- Abuse Protection ---
   if (getActiveCount() >= MAX_SESSIONS) {
     return res.status(429).json({ error: 'Server is busy. Please try again in a few minutes.' })
+  }
+
+  if (getDownloadingCountForIP(req.ip) >= MAX_CONCURRENT_PER_IP) {
+    return res.status(429).json({ error: 'You already have an active download running. Please wait for it to finish before starting another.' })
   }
 
   const rateCheck = await checkRateLimit(req.ip)
@@ -185,6 +190,11 @@ router.post('/upload', upload.single('torrent'), async (req, res) => {
   if (getActiveCount() >= MAX_SESSIONS) {
     if (req.file) fs.unlinkSync(req.file.path)
     return res.status(429).json({ error: 'Server is busy. Please try again in a few minutes.' })
+  }
+
+  if (getDownloadingCountForIP(req.ip) >= MAX_CONCURRENT_PER_IP) {
+    if (req.file) fs.unlinkSync(req.file.path)
+    return res.status(429).json({ error: 'You already have an active download running. Please wait for it to finish before starting another.' })
   }
 
   const rateCheck = await checkRateLimit(req.ip)
@@ -265,7 +275,14 @@ router.post('/cancel/:id', async (req, res) => {
   }
 
   console.log(`[API] User explicitly cancelled session ${req.params.id.substring(0, 6)}`)
+  
+  if (session.status === 'downloading') {
+    recordDownload({ ip: session.ip, infoHash: session.infoHash, fileName: session.name, totalSizeBytes: session.totalSize, status: 'rejected' })
+  }
+  
+  updateSessionStatus(session.id, 'error')
   await cleanup(session.id)
+  
   res.json({ success: true, message: 'Download cancelled and cleaned up.' })
 })
 
@@ -613,32 +630,7 @@ router.post('/start/:id', (req, res) => {
   res.json({ success: true })
 })
 
-// ─── Route: Cancel download ──────────────────────────────────────
-router.post('/cancel/:id', (req, res) => {
-  if (!isValidUUID(req.params.id)) {
-    return res.status(400).json({ error: 'Invalid session ID' })
-  }
 
-  const session = getSession(req.params.id)
-  if (!session) {
-    return res.status(404).json({ error: 'Session not found' })
-  }
-
-  if (session.status === 'downloading') {
-    // Stop the actual WebTorrent download if it's running
-    if (session.torrent) {
-      try {
-        session.torrent.destroy()
-      } catch (e) {}
-    }
-    recordDownload({ ip: session.ip, infoHash: session.infoHash, fileName: session.name, totalSizeBytes: session.totalSize, status: 'rejected' })
-  }
-  
-  updateSessionStatus(session.id, 'error')
-  cleanup(session.id)
-  
-  res.json({ success: true })
-})
 
 // ─── Route 5: Download completed file ────────────────────────────
 // Streams the downloaded file directly to the browser. Never loads the
