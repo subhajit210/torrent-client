@@ -84,6 +84,4 @@ Please report bugs, crashes, and feature requests via the GitHub Issues tracker.
 
 When reporting issues, please include your Node.js version, operating system, and the terminal logs demonstrating the failure.
 
-License
--------
-Torrent Downloader is distributed under the terms of the MIT License.
+
