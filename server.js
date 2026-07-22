@@ -1,3 +1,4 @@
+require('dotenv').config()
 const express = require('express')
 const fs = require('fs')
 const path = require('path')
@@ -70,6 +71,10 @@ app.use(cors({
 // ─── Body Parsing ────────────────────────────────────────────────
 // express.json() parses incoming JSON bodies → puts the result on req.body
 // Limit to 1MB to prevent oversized payloads from crashing the server.
+
+// Trust proxies (essential for Docker, Nginx, Cloudflare) so req.ip returns the real user IP
+app.set('trust proxy', true)
+
 app.use(express.json({ limit: '1mb' }))
 
 // Serve static files (HTML, CSS, JS) from the public/ folder
@@ -78,8 +83,8 @@ app.use(express.static('public'))
 // ─── Routes ──────────────────────────────────────────────────────
 // Mount the torrent routes under /api/torrent
 // So POST /api/torrent and POST /api/torrent/upload
-const torrentRoutes = require('./routes/torrent')
-app.use('/api/torrent', torrentRoutes)
+const { router: torrentRouter, resumeDownload } = require('./routes/torrent')
+app.use('/api/torrent', torrentRouter)
 
 // Mount the TMDB metadata route under /api/metadata
 const metadataRoutes = require('./routes/metadata')
@@ -93,7 +98,46 @@ app.get('/health', (req, res) => {
 // ─── Start server ────────────────────────────────────────────────
 const server = app.listen(PORT, () => {
   console.log(`Server is running on port ${PORT}`)
+  recoverActiveSessions()
 })
+
+const { prisma, sessions } = require('./lib/sessionManager')
+
+async function recoverActiveSessions() {
+  try {
+    const activeSessions = await prisma.activeSession.findMany({
+      where: { status: 'downloading' }
+    })
+    
+    if (activeSessions.length > 0) {
+      console.log(`[Boot] Found ${activeSessions.length} interrupted downloads. Resuming them now...`)
+      
+      for (const dbSession of activeSessions) {
+        const source = dbSession.magnetLink || dbSession.torrentFile
+        
+        const sessionObj = {
+          id: dbSession.id,
+          status: 'pending', // Will be set to 'downloading' by resumeDownload
+          source: source,
+          ip: dbSession.ipAddress,
+          infoHash: dbSession.infoHash,
+          name: dbSession.name,
+          files: dbSession.files,
+          totalSize: Number(dbSession.totalSizeBytes),
+          createdAt: dbSession.createdAt,
+          lastActive: Date.now(),
+          torrent: null,
+          verifiedBytes: 0
+        }
+        
+        sessions.set(dbSession.id, sessionObj)
+        resumeDownload(sessionObj)
+      }
+    }
+  } catch (err) {
+    console.error('[Boot] Failed to recover active sessions:', err)
+  }
+}
 
 // ─── WebSocket Server (Phase 6) ──────────────────────────────────
 // Attaches to the same HTTP server on port 3000.
@@ -223,7 +267,7 @@ function gracefulShutdown(signal) {
   let cleanedCount = 0
   for (const [id, session] of sessions) {
     if (session.status === 'downloading') {
-      cleanup(id)
+      cleanup(id, { preserveFiles: true })
       cleanedCount++
     }
   }

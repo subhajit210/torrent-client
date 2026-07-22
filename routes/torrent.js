@@ -20,7 +20,7 @@ const ANNOUNCE_LIST = [
   'udp://tracker.theoks.net:6969/announce'
 ]
 
-import('webtorrent').then(module => {
+let clientPromise = import('webtorrent').then(module => {
   const WebTorrent = module.default
   client = new WebTorrent({ maxConns: 200 })
   metadataClient = new WebTorrent({ maxConns: 200 })
@@ -55,7 +55,8 @@ const upload = multer({
 // file path, connects to the DHT network, waits for metadata, and
 // returns the file list. Then it immediately removes the torrent
 // so we're not downloading anything yet.
-function fetchMetadata(source) {
+async function fetchMetadata(source) {
+  if (!metadataClient) await clientPromise;
   return new Promise((resolve, reject) => {
     // Timeout — if the DHT doesn't respond in 30 seconds, give up
     const timeout = setTimeout(() => {
@@ -100,12 +101,13 @@ function fetchMetadata(source) {
 }
 
 const { validateTorrent } = require('../lib/validateTorrent')
-const { createSession, getSession, updateLastActive, getActiveCount } = require('../lib/sessionManager')
+const { createSession, getSession, updateLastActive, updateSessionStatus, getActiveCount } = require('../lib/sessionManager')
 const { cleanup } = require('../lib/cleanup')
 const { checkRateLimit, recordDownload } = require('../lib/rateLimiter')
 const { fetchTmdb } = require('../lib/tmdb')
 
 const MAX_SESSIONS = parseInt(process.env.MAX_CONCURRENT_SESSIONS || '10', 10)
+const DEAD_TORRENT_TIMEOUT_MS = parseInt(process.env.DEAD_TORRENT_TIMEOUT_SECONDS || '60', 10) * 1000
 
 // ─── Input Validation Helpers ────────────────────────────────────
 // Prevents path traversal attacks via crafted session IDs.
@@ -215,7 +217,8 @@ router.post('/upload', upload.single('torrent'), async (req, res) => {
     }
 
     // --- PHASE 4: Sessions ---
-    const sessionId = createSession(metadata, metadata.infoHash, req.ip)
+    // Pass the full torrentBuffer as the source so WebTorrent uses the embedded trackers!
+    const sessionId = createSession(metadata, torrentBuffer, req.ip)
     const tmdb = await fetchTmdb(metadata.name)
     res.json({
       sessionId,
@@ -314,23 +317,12 @@ router.get('/status/:id', (req, res) => {
   res.json(response)
 })
 
-// ─── Route 4: Start downloading ──────────────────────────────────
-router.post('/start/:id', (req, res) => {
-  if (!isValidUUID(req.params.id)) {
-    return res.status(400).json({ error: 'Invalid session ID' })
-  }
+// ─── Shared function to start/resume downloading ─────────────────
 
-  const session = getSession(req.params.id)
-  
-  if (!session) {
-    return res.status(404).json({ error: 'Session not found' })
-  }
 
-  if (session.status !== 'pending') {
-    return res.status(400).json({ error: 'Download has already started or finished' })
-  }
-
-  session.status = 'downloading'
+async function resumeDownload(session) {
+  if (!client) await clientPromise;
+  updateSessionStatus(session.id, 'downloading')
   
   // Create a unique folder for this session so concurrent downloads don't collide
   const sessionPath = path.join(__dirname, '..', 'tmp', 'sessions', session.id)
@@ -341,10 +333,10 @@ router.post('/start/:id', (req, res) => {
   // --- Dead torrent timeout ---
   let deadTorrentTimer = setTimeout(() => {
     console.error(`[${session.id.substring(0,6)}] Torrent timeout - no seeders.`)
-    session.status = 'error'
+    updateSessionStatus(session.id, 'error')
     recordDownload({ ip: session.ip, infoHash: session.infoHash, fileName: session.name, totalSizeBytes: session.totalSize, status: 'timed_out' })
     cleanup(session.id)
-  }, 30000)
+  }, DEAD_TORRENT_TIMEOUT_MS)
 
   // Helper function to wire up a torrent's event listeners.
   // We extract this so we can call it again if we need to restart the torrent.
@@ -566,7 +558,8 @@ router.post('/start/:id', (req, res) => {
     torrent.on('done', () => {
       clearInterval(stallChecker)
       if (deadTorrentTimer) clearTimeout(deadTorrentTimer)
-      session.status = 'done'
+      updateSessionStatus(session.id, 'done')
+      updateLastActive(session.id)
       session.verifiedBytes = session.totalSize // Mark as 100%
       console.log(`[${session.id.substring(0,6)}] Download complete! Files are saved in tmp/sessions/${session.id}`)
       // Record the successful download in the database
@@ -585,7 +578,7 @@ router.post('/start/:id', (req, res) => {
       clearInterval(stallChecker)
       if (deadTorrentTimer) clearTimeout(deadTorrentTimer)
       console.error(`[${session.id.substring(0,6)}] Torrent error:`, err.message)
-      session.status = 'error'
+      updateSessionStatus(session.id, 'error')
       recordDownload({ ip: session.ip, infoHash: session.infoHash, fileName: session.name, totalSizeBytes: session.totalSize, status: 'failed' })
       cleanup(session.id)
     })
@@ -598,8 +591,53 @@ router.post('/start/:id', (req, res) => {
   }, (torrent) => {
     wireUpTorrent(torrent, session, sessionPath)
   })
+} // End of resumeDownload logic
 
-  res.json({ success: true, message: 'Download started' })
+// ─── Route 4: Start downloading ──────────────────────────────────
+router.post('/start/:id', (req, res) => {
+  if (!isValidUUID(req.params.id)) {
+    return res.status(400).json({ error: 'Invalid session ID' })
+  }
+
+  const session = getSession(req.params.id)
+  
+  if (!session) {
+    return res.status(404).json({ error: 'Session not found' })
+  }
+
+  if (session.status !== 'pending') {
+    return res.status(400).json({ error: 'Download has already started or finished' })
+  }
+
+  resumeDownload(session)
+  res.json({ success: true })
+})
+
+// ─── Route: Cancel download ──────────────────────────────────────
+router.post('/cancel/:id', (req, res) => {
+  if (!isValidUUID(req.params.id)) {
+    return res.status(400).json({ error: 'Invalid session ID' })
+  }
+
+  const session = getSession(req.params.id)
+  if (!session) {
+    return res.status(404).json({ error: 'Session not found' })
+  }
+
+  if (session.status === 'downloading') {
+    // Stop the actual WebTorrent download if it's running
+    if (session.torrent) {
+      try {
+        session.torrent.destroy()
+      } catch (e) {}
+    }
+    recordDownload({ ip: session.ip, infoHash: session.infoHash, fileName: session.name, totalSizeBytes: session.totalSize, status: 'rejected' })
+  }
+  
+  updateSessionStatus(session.id, 'error')
+  cleanup(session.id)
+  
+  res.json({ success: true })
 })
 
 // ─── Route 5: Download completed file ────────────────────────────
@@ -614,7 +652,7 @@ router.get('/download/:id', (req, res) => {
   const session = getSession(req.params.id)
 
   if (!session) {
-    return res.status(404).json({ error: 'Session not found' })
+    return res.redirect('/?error=expired')
   }
 
   updateLastActive(session.id)
@@ -631,7 +669,7 @@ router.get('/download/:id', (req, res) => {
     const filePath = path.join(sessionPath, file.path)
 
     if (!fs.existsSync(filePath)) {
-      return res.status(404).json({ error: 'File not found on disk. It may have been cleaned up.' })
+      return res.redirect('/?error=expired')
     }
 
     const stat = fs.statSync(filePath)
@@ -682,10 +720,9 @@ router.get('/download/:id', (req, res) => {
   }
 
   // Once the response stream finishes successfully, the file has been fully sent.
-  // We can safely delete the temp files from the server.
+  // We leave it on disk for the 30-minute grace period. The Garbage Collector will delete it later.
   res.on('finish', () => {
-    console.log(`[${session.id.substring(0,6)}] Download complete. Cleaning up temp files...`)
-    cleanup(session.id)
+    console.log(`[${session.id.substring(0,6)}] Download streamed successfully. Grace period started.`)
   })
 })
 
@@ -714,4 +751,4 @@ router.get('/stats', async (req, res) => {
   }
 })
 
-module.exports = router
+module.exports = { router, resumeDownload }

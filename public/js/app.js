@@ -13,6 +13,7 @@ const PROGRESS_SEGMENTS = 40
 const $ = (sel) => document.querySelector(sel)
 
 const magnetInput = $('#magnet-input')
+const clearBtn = $('#clear-btn')
 const fileInput = $('#file-input')
 const uploadBox = $('#upload-box')
 const statusMsg = $('#status-msg')
@@ -44,7 +45,11 @@ function showView(name) {
 
   // Push browser history (so back button works)
   if (!skipNextPush) {
-    history.pushState({ view: name }, '', '')
+    if (!history.state || history.state.view !== name) {
+      history.pushState({ view: name, session: currentSession }, '', '')
+    } else {
+      history.replaceState({ view: name, session: currentSession }, '', '')
+    }
   }
   skipNextPush = false
 }
@@ -139,17 +144,19 @@ function showInfoSkeleton() {
   runLoadingSteps($('#preview-files'))
 }
 
-async function resetToHome() {
-  if (currentSession && typeof currentSession === 'object') {
+async function resetToHome(isPopState = false) {
+  if (!isPopState && currentSession && typeof currentSession === 'object') {
     try {
       await fetch(`${API}/cancel/${currentSession.id}`, { method: 'POST' })
     } catch(err) {}
   }
   localStorage.removeItem('torrex_session')
+  localStorage.removeItem('torrex_last_magnet')
 
   hideError()
   setInputEnabled(true)
   magnetInput.value = ''
+  if (clearBtn) clearBtn.classList.add('hidden')
   currentSession = null
   if (ws) {
     ws.close()
@@ -338,6 +345,8 @@ async function submitMagnet() {
     showError('Invalid magnet link. Must start with magnet:?')
     return
   }
+  
+  localStorage.setItem('torrex_last_magnet', magnetLink)
 
   hideError()
   setInputEnabled(false)
@@ -495,8 +504,13 @@ window.addEventListener('popstate', (event) => {
   if (!state || state.view === 'home') {
     // Going back to home — clean up everything
     skipNextPush = true
-    resetToHome()
+    resetToHome(true)
     return
+  }
+  
+  if (state.session) {
+    currentSession = state.session
+    renderInfoCard(currentSession)
   }
 
   // If going back from download, close websocket (triggers server cleanup)
@@ -531,6 +545,22 @@ const goBtn = $('#go-btn')
 if (goBtn) {
   goBtn.addEventListener('click', submitMagnet)
 }
+
+if (clearBtn) {
+  clearBtn.addEventListener('click', () => {
+    magnetInput.value = ''
+    clearBtn.classList.add('hidden')
+    magnetInput.focus()
+  })
+}
+
+magnetInput.addEventListener('input', () => {
+  if (magnetInput.value.length > 0) {
+    clearBtn.classList.remove('hidden')
+  } else {
+    clearBtn.classList.add('hidden')
+  }
+})
 
 startBtn.addEventListener('click', startDownload)
 newBtn.addEventListener('click', resetToHome)
@@ -574,6 +604,18 @@ if (uploadBox) {
 
 // ─── Auto-Resume on Page Load ────────────────────────────────────
 window.addEventListener('DOMContentLoaded', async () => {
+  const params = new URLSearchParams(window.location.search)
+  if (params.get('error') === 'expired') {
+    showError('Session expired. Please restart your download.')
+    window.history.replaceState({}, document.title, '/')
+  }
+  
+  const savedMagnet = localStorage.getItem('torrex_last_magnet')
+  if (savedMagnet) {
+    magnetInput.value = savedMagnet
+    if (clearBtn) clearBtn.classList.remove('hidden')
+  }
+
   const savedSession = localStorage.getItem('torrex_session')
   if (savedSession) {
     try {

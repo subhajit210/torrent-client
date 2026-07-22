@@ -201,6 +201,30 @@ body {
   color: var(--text-dim);
 }
 
+.clear-btn {
+  background: transparent;
+  border: none;
+  color: var(--text-dim);
+  font-size: 1.3rem;
+  padding: 0 0.6rem;
+  cursor: pointer;
+  height: 100%;
+  transition: color 0.15s;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: -2px; /* optical alignment */
+}
+
+.clear-btn:hover {
+  color: var(--text);
+}
+
+.clear-btn.hidden {
+  display: none;
+}
+
 .go-btn {
   background: transparent;
   border: none;
@@ -611,13 +635,16 @@ body {
 /* ─── Error ──────────────────────────────────────────────────── */
 
 .status-msg {
-  margin-bottom: 1rem;
-  padding: 0.65rem 0.9rem;
-  border: 1px solid rgba(239, 68, 68, 0.25);
-  border-radius: var(--radius-sm);
-  background: rgba(239, 68, 68, 0.05);
-  font-size: 0.8rem;
+  margin-bottom: 1.5rem;
+  padding: 0.85rem 1rem;
+  border: 1px solid rgba(239, 68, 68, 0.3);
+  border-radius: var(--radius-md);
+  background: rgba(239, 68, 68, 0.08);
+  font-size: 0.85rem;
+  font-weight: 500;
   color: var(--red-dim);
+  text-align: center;
+  box-shadow: 0 4px 12px rgba(239, 68, 68, 0.05);
 }
 
 /* ─── Skeleton ───────────────────────────────────────────────── */
