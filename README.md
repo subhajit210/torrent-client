@@ -1,61 +1,89 @@
-# Torrent Downloader
+Torrent Downloader
+==================
 
-A cloud-based torrent downloading server built with Node.js. Paste a magnet link or upload a `.torrent` file, and the server downloads it for you.
+Introduction
+------------
+Torrent Downloader is a high-performance, cloud-based torrent client built on Node.js and WebTorrent. It operates completely in the background, allowing users to submit magnet links or .torrent files to a remote server which handles the heavy lifting of peer-to-peer downloading.
 
-## Features
+Unlike traditional desktop clients, it is designed for deployment on remote Linux servers and features robust crash recovery, automated metadata retrieval, and on-the-fly zip compression for multi-file downloads.
 
-- **Magnet link & .torrent file support** — accepts both input methods
-- **Metadata preview** — fetches file names and sizes before downloading
-- **Validation** — rejects torrents over 1.5GB or with 20+ files
-- **Session management** — tracks multiple concurrent downloads (up to 10)
-- **Verified progress tracking** — monotonic progress that never jumps backwards
-- **Stall recovery** — three-tier system: soft restart for mid-download stalls, endgame assist for final pieces, swarm health diagnostics for dead torrents
-- **WebTorrent crash patches** — automatically patches 6 null-piece crash bugs in WebTorrent on install
 
-## Tech Stack
+Features
+--------
+*   Universal Input: Accepts both raw magnet links and uploaded .torrent files.
+*   Metadata Integration: Automatically parses torrent titles and queries The Movie Database (TMDB) to fetch posters, ratings, and plot summaries before downloading.
+*   Background Execution: Downloads continue entirely independently of the web browser. The server can be safely restarted without losing progress.
+*   Crash Recovery: Integrates with PostgreSQL to persist active session states. In the event of a fatal server crash, all active downloads automatically resume upon reboot.
+*   Stall Recovery System: Implements a three-tier recovery system (Soft Restarts, Endgame Assists, and Swarm Diagnostics) to prevent downloads from hanging at 99%.
+*   Garbage Collection: Built-in disk management automatically sweeps abandoned and completed files after configurable grace periods.
+*   Abuse Protection: Rate limiting and strict file-size constraints prevent server exhaustion.
 
-- **Runtime:** Node.js
-- **Framework:** Express.js
-- **Torrent Engine:** WebTorrent
-- **Protocols:** HTTP, BitTorrent (TCP/uTP), DHT (UDP)
 
-## Setup
+Prerequisites
+-------------
+Before compiling or running the server, ensure your environment meets the following requirements:
+*   Node.js (v18 or higher)
+*   PostgreSQL (Local instance or cloud provider)
 
-```bash
-git clone https://github.com/subhajit210/torrent-client-.git
-cd torrent-client-
-npm install
-npm run dev
-```
 
-Server starts on `http://localhost:3000`.
+Installation
+------------
+Clone the repository to your server:
+$ git clone https://github.com/subhajit210/torrent-client.git
+$ cd torrent-client
 
-## API Endpoints
+Install the required Node.js dependencies:
+$ npm install
 
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| `POST` | `/api/torrent` | Submit a magnet link → get metadata + session ID |
-| `POST` | `/api/torrent/upload` | Upload a `.torrent` file → get metadata + session ID |
-| `POST` | `/api/torrent/start/:id` | Start downloading a session |
-| `GET` | `/api/torrent/status/:id` | Get download progress (for frontend/polling) |
-| `GET` | `/api/torrent/session/:id` | Debug: raw session object |
+Copy the environment template and configure your secrets:
+$ cp .env.example .env
 
-## Project Structure
+Open the `.env` file in your preferred editor. You must provide a valid `DATABASE_URL` pointing to your PostgreSQL instance. If you wish to enable poster generation, you must also provide a `TMDB_API_KEY`.
 
-```
-├── server.js              # Express server entry point
-├── routes/
-│   └── torrent.js         # API routes + download engine
-├── lib/
-│   ├── sessionManager.js  # In-memory session tracking (Map)
-│   ├── validateTorrent.js # Size/file-count validation
-│   └── cleanup.js         # Torrent engine + temp file cleanup
-├── scripts/
-│   └── patch-webtorrent.js # Patches WebTorrent null-piece crashes
-├── tmp/                   # Downloaded files (gitignored)
-└── public/                # Frontend (coming soon)
-```
+Initialize the database schema:
+$ npx prisma migrate dev
 
-## Status
 
-**Under active development.** Core backend is functional — working on WebSocket live progress, file serving, and frontend UI.
+Running
+-------
+To run the server in a development environment with hot-reloading:
+$ npm run dev
+
+To run the server in a production environment:
+$ npm start
+
+The server binds to port 3000 by default. Access the web interface by navigating to `http://localhost:3000` in your browser.
+
+
+API Reference
+-------------
+The backend exposes a REST API for programmatic control.
+
+*   POST /api/torrent
+    Submit a magnet link. Returns metadata and a unique session ID.
+
+*   POST /api/torrent/upload
+    Submit a multipart/form-data request containing a .torrent file. Returns metadata and a session ID.
+
+*   POST /api/torrent/start/:id
+    Instructs the server to begin downloading the specified session ID in the background.
+
+*   POST /api/torrent/cancel/:id
+    Halts the torrent engine for the specified session and purges partial files from the disk.
+
+*   GET /api/torrent/status/:id
+    Returns real-time progress metrics (speed, peers, completion percentage).
+
+*   GET /api/torrent/download/:id
+    Streams the completed file directly to the client. Multi-file torrents are zipped on-the-fly.
+
+
+Support and Contributing
+------------------------
+Please report bugs, crashes, and feature requests via the GitHub Issues tracker. 
+
+When reporting issues, please include your Node.js version, operating system, and the terminal logs demonstrating the failure.
+
+License
+-------
+Torrent Downloader is distributed under the terms of the MIT License.
