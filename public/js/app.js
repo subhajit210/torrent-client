@@ -145,7 +145,7 @@ function showInfoSkeleton() {
 }
 
 async function resetToHome(isPopState = false) {
-  if (currentSession && typeof currentSession === 'object') {
+  if (currentSession && typeof currentSession === 'object' && currentSession.status !== 'done') {
     try {
       await fetch(`${API}/cancel/${currentSession.id}`, { method: 'POST' })
     } catch(err) {}
