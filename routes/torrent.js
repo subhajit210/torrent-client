@@ -101,7 +101,7 @@ async function fetchMetadata(source) {
 }
 
 const { validateTorrent } = require('../lib/validateTorrent')
-const { createSession, getSession, updateLastActive, updateSessionStatus, getActiveCount, getDownloadingCountForIP } = require('../lib/sessionManager')
+const { createSession, getSession, updateLastActive, updateSessionStatus, getActiveCount, getDownloadingCountForIP, getAllSessions } = require('../lib/sessionManager')
 const { cleanup } = require('../lib/cleanup')
 const { checkRateLimit, recordDownload } = require('../lib/rateLimiter')
 const { fetchTmdb } = require('../lib/tmdb')
@@ -126,12 +126,24 @@ function isValidMagnetLink(link) {
   return true
 }
 
+async function cleanupStrandedPendingSessions(ip) {
+  for (const [id, session] of getAllSessions()) {
+    if (session.ip === ip && session.status === 'pending') {
+      console.log(`[API] Cleaning up stranded pending session ${id.substring(0,6)} for IP ${ip}`)
+      await cleanup(id)
+    }
+  }
+}
+
 // ─── Route 1: Magnet link ────────────────────────────────────────
 router.post('/', async (req, res) => {
   // --- Abuse Protection ---
   if (getActiveCount() >= MAX_SESSIONS) {
     return res.status(429).json({ error: 'Server is busy. Please try again in a few minutes.' })
   }
+
+  // Clear any abandoned "preview" sessions for this IP before counting limits
+  await cleanupStrandedPendingSessions(req.ip)
 
   if (getDownloadingCountForIP(req.ip) >= MAX_CONCURRENT_PER_IP) {
     return res.status(429).json({ error: 'You already have an active download running. Please wait for it to finish before starting another.' })
@@ -191,6 +203,9 @@ router.post('/upload', upload.single('torrent'), async (req, res) => {
     if (req.file) fs.unlinkSync(req.file.path)
     return res.status(429).json({ error: 'Server is busy. Please try again in a few minutes.' })
   }
+
+  // Clear any abandoned "preview" sessions for this IP before counting limits
+  await cleanupStrandedPendingSessions(req.ip)
 
   if (getDownloadingCountForIP(req.ip) >= MAX_CONCURRENT_PER_IP) {
     if (req.file) fs.unlinkSync(req.file.path)
