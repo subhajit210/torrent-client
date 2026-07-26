@@ -72,9 +72,6 @@ app.use(cors({
 // express.json() parses incoming JSON bodies → puts the result on req.body
 // Limit to 1MB to prevent oversized payloads from crashing the server.
 
-// Trust proxies (essential for Docker, Nginx, Cloudflare) so req.ip returns the real user IP
-app.set('trust proxy', true)
-
 app.use(express.json({ limit: '1mb' }))
 
 // Serve static files (HTML, CSS, JS) from the public/ folder
@@ -99,6 +96,17 @@ app.get('/health', (req, res) => {
 const server = app.listen(PORT, () => {
   console.log(`Server is running on port ${PORT}`)
   recoverActiveSessions()
+})
+
+server.on('error', (err) => {
+  if (err.code === 'EADDRINUSE') {
+    console.error(`\n[ERROR] Port ${PORT} is already in use.`)
+    console.error(`[ERROR] Another instance of the server (or another app) is running on this port.`)
+    console.error(`[ERROR] Kill it with: Get-Process -Id (Get-NetTCPConnection -LocalPort ${PORT}).OwningProcess | Stop-Process -Force`)
+    process.exit(1)
+  } else {
+    throw err
+  }
 })
 
 const { prisma, sessions } = require('./lib/sessionManager')
@@ -225,10 +233,12 @@ wss.on('connection', (ws, req) => {
     }
   }
 
+  // Declare interval before first use so sendProgress() can reference it
+  let pushInterval = null
+
   // Send initial state immediately, then every second
   sendProgress()
-  let pushInterval = null
-  if (ws.readyState === ws.OPEN && session.status !== 'done' && session.status !== 'error') {
+  if (ws.readyState === ws.OPEN && session.status !== 'done' && session.status !== 'error' && session.status !== 'abandoned') {
     pushInterval = setInterval(sendProgress, 1000)
   }
 

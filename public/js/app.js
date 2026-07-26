@@ -456,39 +456,57 @@ function connectWebSocket() {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
   const wsUrl = `${protocol}//${window.location.host}/ws/${currentSession.id}`
 
-  ws = new WebSocket(wsUrl)
+  let retryCount = 0
+  const MAX_RETRIES = 5
 
-  ws.onmessage = (event) => {
-    const msg = JSON.parse(event.data)
+  function connect() {
+    ws = new WebSocket(wsUrl)
 
-    if (msg.error) {
-      showError(msg.error)
-      return
+    ws.onmessage = (event) => {
+      const msg = JSON.parse(event.data)
+      retryCount = 0 // Reset retry counter on successful message
+
+      if (msg.error) {
+        showError(msg.error)
+        return
+      }
+
+      const progress = msg.progress || 0
+      buildProgressBar($('#d-progress-bar'), progress)
+      $('#d-percent').textContent = `${progress}%`
+      $('#d-speed').textContent = msg.speed || '0 KB/s'
+      $('#d-peers').textContent = msg.peers || 0
+      $('#d-eta').textContent = msg.eta || '∞'
+
+      if (msg.status === 'done') {
+        if (currentSession) currentSession.status = 'done'
+        saveBtn.href = `${API}/download/${currentSession.id}`
+        showView('done')
+      } else if (msg.status === 'error' || msg.status === 'abandoned') {
+        showError('Download was cancelled or encountered an error.')
+        resetToHome(true)
+      }
     }
 
-    const progress = msg.progress || 0
-    buildProgressBar($('#d-progress-bar'), progress)
-    $('#d-percent').textContent = `${progress}%`
-    $('#d-speed').textContent = msg.speed || '0 KB/s'
-    $('#d-peers').textContent = msg.peers || 0
-    $('#d-eta').textContent = msg.eta || '∞'
+    ws.onerror = () => {
+      // onerror is always followed by onclose, so we handle reconnection there
+    }
 
-    if (msg.status === 'done') {
-      saveBtn.href = `${API}/download/${currentSession.id}`
-      showView('done')
-    } else if (msg.status === 'error' || msg.status === 'abandoned') {
-      showError('Download was cancelled or encountered an error.')
-      resetToHome(true)
+    ws.onclose = () => {
+      ws = null
+      // Only attempt reconnect if we're still on the download view and session is active
+      if (currentSession && currentSession.status !== 'done' && retryCount < MAX_RETRIES) {
+        retryCount++
+        const delay = Math.min(1000 * Math.pow(2, retryCount - 1), 10000) // 1s, 2s, 4s, 8s, 10s
+        console.log(`[WS] Connection lost. Reconnecting in ${delay / 1000}s (attempt ${retryCount}/${MAX_RETRIES})...`)
+        setTimeout(connect, delay)
+      } else if (retryCount >= MAX_RETRIES) {
+        showError('Connection lost. Please refresh the page.')
+      }
     }
   }
 
-  ws.onerror = () => {
-    showError('WebSocket connection failed')
-  }
-
-  ws.onclose = () => {
-    ws = null
-  }
+  connect()
 }
 
 // ─── Browser Back Button (History API) ───────────────────────────

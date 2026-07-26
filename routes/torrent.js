@@ -58,9 +58,21 @@ const upload = multer({
 async function fetchMetadata(source) {
   if (!metadataClient) await clientPromise;
   return new Promise((resolve, reject) => {
+    let settled = false
+
+    // Named error handler so we can remove it later to prevent listener leaks
+    const onError = (err) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timeout)
+      reject(err)
+    }
+
     // Timeout — if the DHT doesn't respond in 30 seconds, give up
     const timeout = setTimeout(() => {
-      // Try to remove the torrent if it was added
+      if (settled) return
+      settled = true
+      metadataClient.removeListener('error', onError)
       try { metadataClient.remove(source) } catch (e) {}
       reject(new Error('Timed out waiting for torrent metadata. The torrent may be dead.'))
     }, 30000)
@@ -69,9 +81,10 @@ async function fetchMetadata(source) {
       path: path.join(__dirname, '..', 'tmp', 'sessions', 'metadata-temp'),
       announce: ANNOUNCE_LIST
     }, (torrent) => {
-      // This callback fires when metadata is ready.
-      // torrent.files now has the full file list with names and sizes.
+      if (settled) return
+      settled = true
       clearTimeout(timeout)
+      metadataClient.removeListener('error', onError)
 
       const metadata = {
         name: torrent.name,
@@ -93,10 +106,7 @@ async function fetchMetadata(source) {
     })
 
     // Listen for errors on the client (e.g. invalid magnet link)
-    metadataClient.once('error', (err) => {
-      clearTimeout(timeout)
-      reject(err)
-    })
+    metadataClient.once('error', onError)
   })
 }
 
@@ -354,6 +364,25 @@ router.get('/status/:id', (req, res) => {
 
 async function resumeDownload(session) {
   if (!client) await clientPromise;
+  
+  // --- Disk space check ---
+  // Reject the download if there isn't enough room on the disk
+  const tmpDir = path.join(__dirname, '..', 'tmp')
+  try {
+    const stats = fs.statfsSync(tmpDir)
+    const availableBytes = stats.bavail * stats.bsize
+    const requiredBytes = session.totalSize + (500 * 1024 * 1024) // file size + 500MB safety buffer
+    if (availableBytes < requiredBytes) {
+      console.error(`[${session.id.substring(0,6)}] Not enough disk space. Available: ${(availableBytes / 1024 / 1024 / 1024).toFixed(1)}GB, Required: ${(requiredBytes / 1024 / 1024 / 1024).toFixed(1)}GB`)
+      updateSessionStatus(session.id, 'error')
+      session.errorMessage = 'Server is low on disk space. Please try again later.'
+      return
+    }
+  } catch (err) {
+    // statfsSync may not be available on all platforms, proceed anyway
+    console.warn(`[${session.id.substring(0,6)}] Could not check disk space:`, err.message)
+  }
+
   updateSessionStatus(session.id, 'downloading')
   
   // Create a unique folder for this session so concurrent downloads don't collide
@@ -680,22 +709,50 @@ router.get('/download/:id', (req, res) => {
     }
 
     const stat = fs.statSync(filePath)
+    const fileSize = stat.size
 
-    res.setHeader('Content-Type', 'application/octet-stream')
-    res.setHeader('Content-Disposition', `attachment; filename="${file.name}"`)
-    res.setHeader('Content-Length', stat.size)
+    // Support HTTP Range requests for resumable downloads and media seeking
+    const range = req.headers.range
+    if (range) {
+      const parts = range.replace(/bytes=/, '').split('-')
+      const start = parseInt(parts[0], 10)
+      const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1
+      const chunkSize = (end - start) + 1
 
-    console.log(`[${session.id.substring(0,6)}] Serving file: ${file.name} (${(stat.size / 1024 / 1024).toFixed(1)} MB)`)
+      res.writeHead(206, {
+        'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+        'Accept-Ranges': 'bytes',
+        'Content-Length': chunkSize,
+        'Content-Type': 'application/octet-stream',
+        'Content-Disposition': `attachment; filename="${file.name}"`
+      })
 
-    const readStream = fs.createReadStream(filePath)
-    readStream.pipe(res)
+      console.log(`[${session.id.substring(0,6)}] Serving range ${start}-${end}/${fileSize} of: ${file.name}`)
+      const readStream = fs.createReadStream(filePath, { start, end })
+      readStream.on('error', (err) => {
+        console.error(`[${session.id.substring(0,6)}] File stream error:`, err.message)
+        if (!res.headersSent) {
+          res.status(500).json({ error: 'Failed to stream file' })
+        }
+      })
+      readStream.pipe(res)
+    } else {
+      // No Range header — serve the full file
+      res.setHeader('Content-Type', 'application/octet-stream')
+      res.setHeader('Content-Disposition', `attachment; filename="${file.name}"`)
+      res.setHeader('Content-Length', fileSize)
+      res.setHeader('Accept-Ranges', 'bytes')
 
-    readStream.on('error', (err) => {
-      console.error(`[${session.id.substring(0,6)}] File stream error:`, err.message)
-      if (!res.headersSent) {
-        res.status(500).json({ error: 'Failed to stream file' })
-      }
-    })
+      console.log(`[${session.id.substring(0,6)}] Serving file: ${file.name} (${(fileSize / 1024 / 1024).toFixed(1)} MB)`)
+      const readStream = fs.createReadStream(filePath)
+      readStream.on('error', (err) => {
+        console.error(`[${session.id.substring(0,6)}] File stream error:`, err.message)
+        if (!res.headersSent) {
+          res.status(500).json({ error: 'Failed to stream file' })
+        }
+      })
+      readStream.pipe(res)
+    }
   } else {
     // ── Multi-file: zip on the fly ──
     // level: 0 = store only (no compression). Much faster for media files
@@ -727,9 +784,10 @@ router.get('/download/:id', (req, res) => {
   }
 
   // Once the response stream finishes successfully, the file has been fully sent.
-  // We leave it on disk for the 30-minute grace period. The Garbage Collector will delete it later.
+  // Mark the session as served so the GC can clean it up faster (5 min instead of 30).
   res.on('finish', () => {
-    console.log(`[${session.id.substring(0,6)}] Download streamed successfully. Grace period started.`)
+    console.log(`[${session.id.substring(0,6)}] Download streamed successfully. Short grace period started.`)
+    session.servedAt = Date.now()
   })
 })
 
