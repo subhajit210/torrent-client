@@ -3,5 +3,6 @@ tmp/
 .env
 instructions.md
 PROJECT_ROADMAP.md
+futurescope.md
 
 /lib/generated/prisma

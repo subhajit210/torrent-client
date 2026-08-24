@@ -8,7 +8,6 @@ let skipNextPush = false // flag to avoid double-push on popstate
 
 const VIEWS = ['home', 'preview', 'download', 'done']
 const INFO_VIEWS = ['preview', 'download', 'done'] // views where torrent-info is visible
-const PROGRESS_SEGMENTS = 40
 
 const $ = (sel) => document.querySelector(sel)
 
@@ -22,6 +21,7 @@ const saveBtn = $('#save-btn')
 const newBtn = $('#new-btn')
 const cancelBtn = $('#cancel-btn')
 const torrentInfo = $('#torrent-info')
+const selectAll = $('#select-all')
 
 // ─── Helpers ─────────────────────────────────────────────────────
 
@@ -137,7 +137,7 @@ function showInfoSkeleton() {
   $('#info-title').innerHTML = '<div class="skeleton-box skeleton-title"></div>'
   $('#info-meta').innerHTML = '<div class="skeleton-box skeleton-meta"></div>'
   $('#info-overview').innerHTML = '<div class="skeleton-box skeleton-text"></div><div class="skeleton-box skeleton-text"></div><div class="skeleton-box skeleton-text"></div>'
-  $('#info-size').innerHTML = '<div class="skeleton-box skeleton-meta" style="width: 20%; margin-top: 1rem;"></div>'
+  $('#info-size').innerHTML = '<div class="skeleton-box skeleton-size"></div>'
 
   $('#info-overview').classList.remove('hidden')
 
@@ -165,22 +165,10 @@ async function resetToHome(isPopState = false) {
   showView('home')
 }
 
-function buildProgressBar(container, percent) {
-  container.innerHTML = ''
-  const filled = Math.round((percent / 100) * PROGRESS_SEGMENTS)
-
-  for (let i = 0; i < PROGRESS_SEGMENTS; i++) {
-    const seg = document.createElement('span')
-    seg.className = 'progress-segment'
-
-    if (i < filled) {
-      seg.classList.add(i < filled - 1 ? 'progress-segment--filled' : 'progress-segment--mid')
-    } else {
-      seg.classList.add('progress-segment--empty-hatch')
-    }
-
-    container.appendChild(seg)
-  }
+function setProgress(percent) {
+  $('#d-progress-fill').style.width = `${percent}%`
+  $('#d-progress-bar').setAttribute('aria-valuenow', percent)
+  $('#d-percent').textContent = `${percent}%`
 }
 
 // ─── Shared Torrent Info Card ────────────────────────────────────
@@ -244,13 +232,6 @@ function renderInfoCard(data) {
     fallback.classList.remove('hidden')
   }
 
-  // File list (in view-preview)
-  const filesEl = $('#preview-files')
-  filesEl.innerHTML = buildFileTreeHTML(files)
-
-  startBtn.disabled = false
-  startBtn.textContent = 'Start Download'
-
   currentSession = {
     id: data.sessionId || data.id,
     name: data.name,
@@ -260,80 +241,143 @@ function renderInfoCard(data) {
     tmdb
   }
   localStorage.setItem('torrex_session', JSON.stringify(currentSession))
+
+  // Limits come from the server so the button can be disabled before the
+  // request rather than after a 400.
+  if (data.maxSelectedSize) limits.size = data.maxSelectedSize
+  if (data.maxSelectedFiles) limits.files = data.maxSelectedFiles
+
+  renderFileTree(files)
+  startBtn.textContent = 'Start Download'
 }
 
-function escapeHtml(str) {
-  return String(str)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-}
+// ─── File tree + selection ───────────────────────────────────────
 
-function buildFileTreeHTML(files) {
-  if (!files || files.length === 0) return ''
+const selection = new Set()
+const limits = { size: Infinity, files: Infinity }
 
-  const root = { type: 'folder', name: 'Root', size: 0, children: {} }
+/** Groups the flat file list into a folder tree. Leaves carry their index. */
+function buildTree(files) {
+  const root = { children: new Map(), indexes: [], size: 0 }
 
-  // Build the tree
   for (const file of files) {
-    const parts = (file.path || file.name).split(/[\/\\]/)
-    let current = root
+    const parts = (file.path || file.name).split(/[/\\]/)
+    let node = root
+    node.indexes.push(file.index)
+    node.size += file.size
 
-    for (let i = 0; i < parts.length - 1; i++) {
-      const part = parts[i]
-      if (!current.children[part]) {
-        current.children[part] = { type: 'folder', name: part, size: 0, children: {} }
+    for (const part of parts.slice(0, -1)) {
+      if (!node.children.has(part)) {
+        node.children.set(part, { children: new Map(), indexes: [], size: 0 })
       }
-      current = current.children[part]
+      node = node.children.get(part)
+      node.indexes.push(file.index)
+      node.size += file.size
     }
 
-    const fileName = parts[parts.length - 1]
-    current.children[fileName] = { type: 'file', name: fileName, size: file.size }
+    node.children.set(parts[parts.length - 1], { index: file.index, size: file.size })
   }
 
-  // Calculate folder sizes recursively
-  function calcSize(node) {
-    if (node.type === 'file') return node.size
-    let sum = 0
-    for (const key in node.children) {
-      sum += calcSize(node.children[key])
-    }
-    node.size = sum
-    return sum
-  }
-  calcSize(root)
-
-  // Generate HTML — folders get an accent marker, files just indent
-  function renderNode(node, depth = 0) {
-    if (node.type === 'file') {
-      return `
-        <div class="file-tree__row file-tree__row--file" style="padding-left: ${depth * 1.5 + 0.5}rem;">
-          <span class="file-tree__name">${escapeHtml(node.name)}</span>
-          <span class="file-tree__size">${formatBytes(node.size)}</span>
-        </div>
-      `
-    } else {
-      let html = ''
-      if (depth > 0) {
-        html += `
-          <div class="file-tree__row file-tree__row--folder" style="padding-left: ${(depth - 1) * 1.5 + 0.5}rem;">
-            <span class="file-tree__name"><span class="file-tree__marker">▸</span>${escapeHtml(node.name)}</span>
-            <span class="file-tree__size">${formatBytes(node.size)}</span>
-          </div>
-        `
-      }
-
-      const nextDepth = depth === 0 ? 1 : depth + 1
-      for (const key in node.children) {
-        html += renderNode(node.children[key], nextDepth)
-      }
-      return html
-    }
-  }
-
-  return renderNode(root)
+  return root
 }
+
+function renderFileTree(files) {
+  const container = $('#preview-files')
+  container.innerHTML = ''
+  selection.clear()
+  for (const file of files) selection.add(file.index)
+
+  // A label wrapping the checkbox makes the whole row clickable for free.
+  const row = (name, node, depth) => {
+    const isFolder = !!node.children
+    const el = document.createElement('label')
+    el.className = `file-tree__row file-tree__row--${isFolder ? 'folder' : 'file'}`
+    el.dataset.depth = Math.min(depth, 4)
+
+    const box = document.createElement('input')
+    box.type = 'checkbox'
+    box.checked = true
+    box.dataset.indexes = (isFolder ? node.indexes : [node.index]).join(',')
+    box.addEventListener('change', toggle)
+
+    const label = document.createElement('span')
+    label.className = 'file-tree__name'
+    label.textContent = name
+
+    const size = document.createElement('span')
+    size.className = 'file-tree__size'
+    size.textContent = formatBytes(node.size)
+
+    el.append(box, label, size)
+    container.appendChild(el)
+    return el
+  }
+
+  const walk = (node, depth) => {
+    for (const [name, child] of node.children) {
+      row(name, child, depth)
+      if (child.children) walk(child, depth + 1)
+    }
+  }
+
+  walk(buildTree(files), 0)
+  selectAll.checked = true
+  selectAll.indeterminate = false
+  updateSelection()
+}
+
+function boxIndexes(box) {
+  return box.dataset.indexes.split(',').map(Number)
+}
+
+function toggle(event) {
+  for (const index of boxIndexes(event.target)) {
+    if (event.target.checked) selection.add(index)
+    else selection.delete(index)
+  }
+  syncBoxes()
+  updateSelection()
+}
+
+/** Redraws every box from the selection set, so folders show mixed state. */
+function syncBoxes() {
+  for (const box of document.querySelectorAll('#preview-files input')) {
+    const indexes = boxIndexes(box)
+    const on = indexes.filter(i => selection.has(i)).length
+    box.checked = on === indexes.length
+    box.indeterminate = on > 0 && on < indexes.length
+  }
+
+  const total = currentSession?.files?.length || 0
+  selectAll.checked = selection.size === total
+  selectAll.indeterminate = selection.size > 0 && selection.size < total
+}
+
+function updateSelection() {
+  const chosen = (currentSession?.files || []).filter(f => selection.has(f.index))
+  const bytes = chosen.reduce((sum, f) => sum + f.size, 0)
+  const over = bytes > limits.size || chosen.length > limits.files
+
+  let text = 'nothing selected'
+  if (chosen.length) {
+    text = `${chosen.length} of ${currentSession.files.length} · ${formatBytes(bytes)}`
+    if (over) text += ` — max ${formatBytes(limits.size)} / ${limits.files} files`
+  }
+
+  const summary = $('#select-summary')
+  summary.textContent = text
+  summary.classList.toggle('select-summary--over', over)
+  startBtn.disabled = !chosen.length || over
+}
+
+selectAll.addEventListener('change', () => {
+  selection.clear()
+  if (selectAll.checked) {
+    for (const file of currentSession?.files || []) selection.add(file.index)
+  }
+  syncBoxes()
+  updateSelection()
+})
 
 // ─── Submit magnet / upload ────────────────────────────────────────
 
@@ -420,13 +464,17 @@ async function submitUpload(file) {
 // ─── Download + WebSocket ──────────────────────────────────────────
 
 async function startDownload() {
-  if (!currentSession) return
+  if (!currentSession || !selection.size) return
 
   startBtn.disabled = true
   startBtn.textContent = 'Starting…'
 
   try {
-    const res = await fetch(`${API}/start/${currentSession.id}`, { method: 'POST' })
+    const res = await fetch(`${API}/start/${currentSession.id}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fileIndexes: [...selection] })
+    })
     const data = await res.json()
 
     if (!res.ok) {
@@ -437,11 +485,11 @@ async function startDownload() {
     }
 
     hideError()
-    buildProgressBar($('#d-progress-bar'), 0)
-    $('#d-percent').textContent = '0%'
+    setProgress(0)
     $('#d-speed').textContent = '0 KB/s'
     $('#d-peers').textContent = '0'
-    $('#d-eta').textContent = '∞'
+    $('#d-eta').textContent = '—'
+    setDownloadState('queued', data.queuePosition)
 
     showView('download')
     connectWebSocket()
@@ -450,6 +498,14 @@ async function startDownload() {
     startBtn.textContent = 'Start Download'
     showError('Network error starting download')
   }
+}
+
+/** Queued and downloading share one view; the label and note tell them apart. */
+function setDownloadState(status, queuePosition, note) {
+  $('#d-label').textContent = status
+  $('#d-note').textContent = status === 'queued'
+    ? (queuePosition ? `Waiting for a free slot — number ${queuePosition} in line.` : 'Waiting for a free slot.')
+    : (note || '')
 }
 
 function connectWebSocket() {
@@ -471,19 +527,22 @@ function connectWebSocket() {
         return
       }
 
-      const progress = msg.progress || 0
-      buildProgressBar($('#d-progress-bar'), progress)
-      $('#d-percent').textContent = `${progress}%`
+      setProgress(msg.progress || 0)
       $('#d-speed').textContent = msg.speed || '0 KB/s'
       $('#d-peers').textContent = msg.peers || 0
-      $('#d-eta').textContent = msg.eta || '∞'
+      $('#d-eta').textContent = msg.eta || '—'
+      setDownloadState(
+        msg.status,
+        msg.queuePosition,
+        `${formatBytes(msg.verifiedBytes)} of ${formatBytes(msg.totalBytes)}`
+      )
 
       if (msg.status === 'done') {
         if (currentSession) currentSession.status = 'done'
         saveBtn.href = `${API}/download/${currentSession.id}`
         showView('done')
-      } else if (msg.status === 'error' || msg.status === 'abandoned') {
-        showError('Download was cancelled or encountered an error.')
+      } else if (msg.status === 'error' || msg.status === 'expired') {
+        showError(msg.errorMessage || 'The download was cancelled or failed.')
         resetToHome(true)
       }
     }
@@ -640,20 +699,22 @@ window.addEventListener('DOMContentLoaded', async () => {
         const res = await fetch(`${API}/status/${parsed.id}`)
         if (res.ok) {
           const data = await res.json()
-          if (data.status === 'downloading' || data.status === 'done') {
+          if (['queued', 'downloading', 'done'].includes(data.status)) {
             currentSession = parsed
-            
+
             // Re-hydrate the full UI using the cached data
             renderInfoCard(parsed)
-            
+
             torrentInfo.classList.remove('hidden')
 
-            if (data.status === 'downloading') {
-              showView('download')
-              connectWebSocket()
-            } else if (data.status === 'done') {
+            if (data.status === 'done') {
               saveBtn.href = `${API}/download/${currentSession.id}`
               showView('done')
+            } else {
+              setProgress(data.progress || 0)
+              setDownloadState(data.status, data.queuePosition)
+              showView('download')
+              connectWebSocket()
             }
           } else {
              localStorage.removeItem('torrex_session')

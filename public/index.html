@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="description" content="Torrex — download torrents directly in your browser." />
   <title>torrex</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
   <link rel="stylesheet" href="/css/style.css" />
 </head>
 <body>
@@ -12,14 +13,9 @@
 
     <header class="topbar">
       <div class="topbar-inner">
-        <div class="logo-blocks">
-          <span class="l-block l-white">T</span>
-          <span class="l-block l-purple-1">O</span>
-          <span class="l-block l-purple-2">R</span>
-          <span class="l-block l-purple-3">R</span>
-          <span class="l-block l-purple-4">E</span>
-          <span class="l-block l-purple-5">X</span>
-        </div>
+        <a class="logo" href="/">
+          <span class="logo-dot"></span>torrex
+        </a>
       </div>
     </header>
 
@@ -33,7 +29,7 @@
         <section id="view-home">
           <div class="home-wrap">
 
-            <p class="home-subtitle">Paste a magnet link or upload a .torrent file to get started.</p>
+            <h1 class="home-title">Paste a magnet link</h1>
 
             <div class="premium-search-box">
               <span class="input-prompt">›</span>
@@ -80,9 +76,16 @@
         <!-- Preview -->
         <section id="view-preview" class="hidden">
           <div class="panel">
-            <div class="panel-label">files</div>
+            <div class="panel-head">
+              <div class="panel-label">files</div>
+              <label class="select-all">
+                <input type="checkbox" id="select-all" checked />
+                <span>all</span>
+              </label>
+            </div>
             <div id="preview-files" class="file-tree"></div>
             <div class="action-row">
+              <span id="select-summary" class="select-summary"></span>
               <button type="button" id="start-btn" class="btn btn-primary">Start Download</button>
             </div>
           </div>
@@ -91,10 +94,17 @@
         <!-- Download -->
         <section id="view-download" class="hidden">
           <div class="panel">
-            <div class="panel-label">downloading</div>
+            <div class="panel-label" id="d-label">downloading</div>
             <div class="download-item">
               <div class="d-stats-row" id="d-stats">
-                <div class="d-progress-container" id="d-progress-bar"></div>
+                <div
+                  class="d-progress-container"
+                  id="d-progress-bar"
+                  role="progressbar"
+                  aria-valuemin="0"
+                  aria-valuemax="100"
+                  aria-valuenow="0"
+                ><div class="d-progress-fill" id="d-progress-fill"></div></div>
                 <div class="d-metrics">
                   <div class="stat stat--primary">
                     <span class="stat-value" id="d-percent">0%</span>
@@ -109,11 +119,12 @@
                     <span class="stat-label">peers</span>
                   </div>
                   <div class="stat">
-                    <span class="stat-value" id="d-eta">∞</span>
+                    <span class="stat-value" id="d-eta">—</span>
                     <span class="stat-label">eta</span>
                   </div>
                 </div>
               </div>
+              <p class="d-note" id="d-note" aria-live="polite"></p>
             </div>
             <div class="action-row">
               <button type="button" id="cancel-btn" class="btn btn-danger">Cancel</button>
@@ -125,7 +136,7 @@
         <section id="view-done" class="hidden">
           <div class="panel">
             <div class="panel-label">complete</div>
-            <p class="done-msg">Download complete. Your file is ready.</p>
+            <p class="done-msg">Your file is ready. The link stays live for a short while.</p>
             <div class="action-row">
               <a href="#" id="save-btn" class="btn btn-primary">Save File</a>
               <button type="button" id="new-btn" class="btn btn-secondary">New Download</button>
