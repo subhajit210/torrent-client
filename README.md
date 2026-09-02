@@ -78,10 +78,4 @@ The backend exposes a REST API for programmatic control.
     Streams the completed file directly to the client. Multi-file torrents are zipped on-the-fly.
 
 
-Support and Contributing
-------------------------
-Please report bugs, crashes, and feature requests via the GitHub Issues tracker. 
-
-When reporting issues, please include your Node.js version, operating system, and the terminal logs demonstrating the failure.
-
 
