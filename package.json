@@ -1,36 +1,24 @@
 {
-  "name": "torrent",
-  "version": "1.0.0",
-  "main": "index.js",
-  "scripts": {
-    "start": "node server.js",
-    "dev": "nodemon server.js",
-    "postinstall": "node scripts/patch-webtorrent.js",
-    "test": "echo \"Error: no test specified\" && exit 1"
+  "name": "torrex",
+  "version": "2.0.0",
+  "description": "Cloud torrent client: the server downloads, the browser streams the result.",
+  "type": "module",
+  "main": "server.js",
+  "engines": {
+    "node": ">=22.13"
   },
-  "keywords": [],
-  "author": "",
+  "scripts": {
+    "start": "node --env-file-if-exists=.env server.js",
+    "dev": "node --watch --env-file-if-exists=.env server.js",
+    "test": "node --test"
+  },
   "license": "ISC",
-  "description": "",
   "dependencies": {
-    "@prisma/adapter-pg": "^7.8.0",
-    "@prisma/client": "^7.8.0",
-    "@viren070/parse-torrent-title": "^0.7.8",
     "archiver": "^8.0.0",
-    "cors": "^2.8.6",
-    "dotenv": "^17.4.2",
     "express": "^5.2.1",
     "helmet": "^8.3.0",
     "multer": "^2.2.0",
-    "parse-torrent-name": "^0.5.4",
-    "pg": "^8.22.0",
-    "prisma": "^7.8.0",
-    "torrent-name-parser": "^0.6.5",
-    "uuid": "^14.0.1",
     "webtorrent": "^3.0.16",
     "ws": "^8.21.1"
-  },
-  "devDependencies": {
-    "nodemon": "^3.1.14"
   }
 }
